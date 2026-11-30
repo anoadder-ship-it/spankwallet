@@ -20246,3 +20246,283 @@ alleen als meetinstrument.
    laten staan.
 
 **Stand.** Eén commit op `afhankelijkheden-2026-11-vervolg`, niet gepusht. De beoordeling volgt in een verse sessie.
+
+## 201. Tekstronde: zeven lage punten uit de beoordeling van §200 en een meting van de wortelcertificaten (2026-11-30)
+
+**Samenvatting.** De beoordeling van §200 (`origin/main` = `8b20378492218d094b5987be4832128a9ec0d356`, op
+2026-11-30 gecontroleerd met `git ls-remote origin refs/heads/main`) leverde zeven lage punten op (L1 tot en met L7).
+Daarnaast is één meting gedaan voor een toekomstig besluit (M). Uitgevoerd in een lokale sessie (Claude) op branch
+`tekstronde-2026-11` vanaf `origin/main`. §199 en §200 en hun commits blijven ongewijzigd; deze sectie is alleen een
+toevoeging. Metingen op 2026-11-30 op deze machine (aarch64-unknown-linux-gnu, rustc 1.97.1, OpenSSL 3.0.13,
+python3 met `cryptography` 41.0.7); vastgelegde tijdstempels 19:09:19, 20:05:55 en 21:24:56 UTC. Proefprogramma's,
+uitgepakte crates, certificaten en builds staan in een scratchmap buiten de repo (`--locked --offline`); de werkmap
+bleef schoon. De `.crate`-bestanden komen uit de cargo-cache; hun sha256 is per bestand vergeleken met de
+lockchecksum (`origin/main` en, voor de oude versies, `581ae56`) en gelijk.
+
+Kort:
+- L1: rustls-webpki 0.103.17 accepteert een kritieke SCT-extensie zonder de SCT's te controleren; dat wijkt af van
+  RFC 5280 par. 4.2. rustls 0.23.46 en webpki dwingen Certificate Transparency vóór en na de update niet af. De
+  verruiming vraagt nog steeds een keten naar een vertrouwd anker.
+- L2: naamsvermelding was vóór de update al nodig. Kanttekening: de meegeleverde C-code is niet alleen BSD of GPLv2;
+  `divsufsort` is MIT en zit gelinkt in het programma.
+- L3: een tussencertificaat met een misvormde SCT-extensie laat alleen dat kandidaatpad vallen; de verificatie
+  faalt pas als er geen ander pad is. Gemeten met geldig ondertekende eigen ketens.
+- L4 en L5: telcommando's en objectgroottes reproduceerbaar vastgelegd; de bestandsgrootte hangt van het buildpad
+  af, de code niet.
+- M: webpki-roots 1.0.12 heeft 112 wortels, 73 RSA en 39 ECC. De Helius-keten eindigt op ISRG Root X2 (ECC P-384).
+
+### L1: kritieke SCT-extensie en Certificate Transparency
+
+**Bevinding.** In 0.103.17 handelt `remember_cert_extension` de OID 1.3.6.1.4.1.11129.2.4.2 (`SCT_LIST_OID`,
+`src/x509.rs:134`) af vóór `remember_extension` (`src/cert.rs:301-307`). Daardoor komt de extensie niet bij
+`Extension::unsupported` (`src/x509.rs:26-31`), de enige plek die bij `UnknownExtensionPolicy::Strict` (standaard
+voor `Cert::from_der`, `src/cert.rs:58-60` en `src/x509.rs:84-89`) een kritieke extensie weigert. De vlag `critical`
+wordt in de SCT-tak niet gelezen. De waarde gaat naar `cert.scts` (`src/cert.rs:48`). De enige lezer is
+`sct_log_timestamps` (`src/end_entity.rs:172-183`), met het commentaar "Note this method does not verify the SCTs
+themselves". In 0.103.14 gaat dezelfde extensie naar `unsupported` en geeft kritiek `UnsupportedCriticalExtension`.
+
+RFC 5280 par. 4.2 (`rfc5280.txt` van rfc-editor.org, sha256 `a2f2628c…633345d`, regels 1425-1428): "A
+certificate-using system MUST reject the certificate if it encounters a critical extension it does not recognize or
+a critical extension that contains information that it cannot process." webpki herkent de extensie, maar verwerkt de
+inhoud niet (de SCT's worden niet gecontroleerd). Een kritieke SCT-extensie accepteren wijkt dus af van deze regel.
+Ter vergelijking: `openssl verify -CAfile root.pem int_critsct.pem` (OpenSSL 3.0.13) geeft "error 34 at 0 depth
+lookup: unhandled critical extension".
+
+**Commando's.**
+- `sed -n 290,312p src/cert.rs`, `sed -n 20,95p src/x509.rs`, `sed -n 168,184p src/end_entity.rs` in de
+  uitgepakte `rustls-webpki-0.103.17`; `grep -rn 'scts' src` (alleen `cert.rs`, `end_entity.rs` en de test in `sct.rs`).
+- `grep -rn -i 'sct\|transparen' src` in `rustls-webpki-0.103.14`: geen treffer.
+- `grep -rn -i 'sct\|transparen' src` in `rustls-0.23.46`: alleen de enumwaarde `SCT => 0x0012`
+  (`msgs/enums.rs:124`), de foutvariant `UnsolicitedSctList` (`error.rs:312`), een test en drie keer
+  "transparent(ly)" in commentaar. `grep -rn 'ExtensionType::SCT\|UnsolicitedSctList' src | grep -v _test`:
+  alleen de definitie in `error.rs`. rustls vraagt dus geen SCT's aan in de handshake en controleert ze niet.
+
+**Resultaat.** Certificate Transparency wordt in onze TLS-stapel (rustls 0.23.46 met rustls-webpki) vóór de update
+(0.103.14) en erna (0.103.17) niet afgedwongen. Wat ruimer wordt: een certificaat met een kritieke SCT-extensie werd
+geweigerd en wordt nu geaccepteerd. Zo'n certificaat moet nog steeds via geldige handtekeningen naar een vertrouwd
+anker leiden (bij ons een van de 112 wortels in webpki-roots 1.0.12) en aan de overige controles voldoen. Een
+aanvaller heeft dus nog steeds een certificaat van een vertrouwde CA nodig. In L3 is dat gemeten: het tussencertificaat
+met een kritieke SCT-extensie werd alleen geaccepteerd in een keten naar het opgegeven anker. Niet nagegaan: of CA's
+zulke certificaten uitgeven, en hoe browsers ermee omgaan.
+
+### L2: naamsvermelding bestond al vóór de update
+
+**Commando's.** In de uitgepakte `zstd-sys-2.0.16+zstd.1.5.7` en `zstd-sys-2.1.3+zstd.1.5.7`: `ls | grep -i -E
+'licen|copying'`, `grep '^license' Cargo.toml`, `cat LICENSE`, `diff LICENSE.BSD-3-Clause` tussen beide,
+`cmp zstd/LICENSE` en `cmp zstd/COPYING`, `diff -rq zstd/lib`, en in `zstd/lib`: `find . -name '*.[chS]' | wc -l`
+en `find . -name '*.[chS]' | xargs grep -L 'This source code is licensed under both the BSD-style'`.
+
+**Resultaat.**
+- `zstd-sys` 2.0.16 had al vier licentiebestanden: `LICENSE` ("MIT or Apache-2.0"), `LICENSE.Apache-2.0`,
+  `LICENSE.Mit` en `LICENSE.BSD-3-Clause` ("The auto-generated bindings are under the 3-clause BSD license",
+  "Copyright (c) 2016-present, Facebook, Inc."). In 2.1.3 verschilt `LICENSE.BSD-3-Clause` alleen in de
+  copyrightregel en de naam Meta in de derde clausule.
+- `zstd/LICENSE` (BSD) en `zstd/COPYING` (GPLv2) zijn in beide versies byte-gelijk. `zstd/lib` is gelijk op het
+  nieuwe `libzstd.pc.in` na (§200 punt 2).
+- Van de 90 `.c`-, `.h`- en `.S`-bestanden in `zstd/lib` hebben er 88 de kop "licensed under both the BSD-style
+  license … and the GPLv2". De twee andere zijn `dictBuilder/divsufsort.c` en `dictBuilder/divsufsort.h`, onder een
+  MIT-achtige licentie ("Copyright (c) 2003-2008 Yuta Mori", "Permission is hereby granted, free of charge"). De
+  stelling "de meegeleverde C-code was altijd BSD of GPLv2" klopt dus niet helemaal.
+- `divsufsort` wordt gecompileerd met de feature `zdict_builder` (`build.rs:112-113` in 2.0.16, `:285-286` in 2.1.3),
+  die bij ons actief is (§200 punt 2). In het eindprogramma van een schone debugbuild (zie L4) staat het als lokaal
+  symbool: `nm spankwallet-desktop | grep -i divsufsort` geeft `t divsufsort`.
+- Conclusie: bij verspreiding als binary bestond de plicht om licentieteksten mee te leveren al vóór de update: de
+  MIT-tekst van de oude Rust-crates (§200 punt 2), BSD-3 of GPLv2 voor de zstd-C-code, BSD-2 voor `lib/legacy`
+  en MIT voor `divsufsort`. De update verandert alleen de gedeclareerde licentie van de Rust-crates. Andere crates
+  dan de zstd-familie zijn hier niet geïnventariseerd.
+
+Het open besluit heet voortaan "licenties van derden" en gaat over het hele programma, niet alleen over zstd. Er
+wordt hier geen keuze gemaakt; zie Open besluiten.
+
+### L3: tussencertificaat met een misvormde SCT-extensie
+
+**Opzet.** In een lege scratchmap buiten de repo met `openssl` (P-256, SHA-256) een eigen wortel `L3-Root`
+(self-signed, CA), een tussensleutel `L3-Int` en een eindcertificaat `test.example` (serverAuth, SAN). Van het
+tussencertificaat zijn vier varianten gemaakt, alle met hetzelfde onderwerp en dezelfde sleutel en door de wortel
+ondertekend: zonder SCT ("goed"), met SCT-waarde `05 00` (NULL in plaats van OCTET STRING, niet kritiek:
+"misvormd"), met een goed gevormde lege OCTET STRING maar kritiek ("kritiek"), en misvormd én kritiek. Daarnaast een
+eindcertificaat met de misvormde SCT. `openssl verify -CAfile root.pem -untrusted int_good.pem` geeft OK voor de
+goede en misvormde varianten; de twee kritieke weigert OpenSSL om de kritieke extensie (zie L1), niet om de
+handtekening. Proefprogramma: `EndEntityCert::try_from`, daarna `verify_for_usage(ALL_VERIFICATION_ALGS, [L3-Root],
+<tussencertificaten in de gegeven volgorde>, UnixTime::now(), KeyUsage::server_auth(), None, None)`. Twee keer gebouwd,
+met `rustls-webpki` `=0.103.14` en `=0.103.17`, beide met `ring` 0.17.14 en `rustls-pki-types` 1.15.1 (gecontroleerd
+in de lock van het proefprogramma).
+
+| eindcert. ← tussencertificaten | 0.103.14 | 0.103.17 |
+|---|---|---|
+| ← [goed] | Ok via goed | Ok via goed |
+| ← [misvormd] | Ok via misvormd | `BadDer` |
+| ← [misvormd, goed] | Ok via misvormd | Ok via goed |
+| ← [goed, misvormd] | Ok via goed | Ok via goed |
+| ← [kritiek] | `UnsupportedCriticalExtension` | Ok via kritiek |
+| ← [kritiek, goed] | Ok via goed | Ok via kritiek |
+| ← [misvormd+kritiek] | `UnsupportedCriticalExtension` | `BadDer` |
+| ← [misvormd+kritiek, goed] | Ok via goed | Ok via goed |
+| eindcert. met misvormde SCT ← [goed] | Ok | `BadDer` (bij parsen) |
+
+"Via" is het tussencertificaat in het gevonden pad (`VerifiedPath::intermediate_certificates`). De naamcontrole
+`verify_is_valid_for_subject_name("test.example")` gaf bij elke Ok ook Ok.
+
+**Resultaat.** Bij een tussencertificaat valt alleen dat kandidaatpad weg; de verificatie faalt pas als er geen
+ander pad is, en geeft dan `BadDer`. Dat past bij de code: in `verify_cert.rs:125` staat `Cert::from_der(…)?` binnen
+`loop_while_non_fatal_error`, en `Error::is_fatal` (`error.rs:363-370`) geldt alleen voor de drie budgetfouten. Bij
+het eindcertificaat faalt de verificatie direct.
+
+Beperkingen:
+- eigen wortel als enig anker; geen echte CA, geen webpki-roots, één sleuteltype (P-256);
+- de handtekeningen zijn hier wél geldig (anders dan in de tabel van §200) en de hele keten wordt geverifieerd;
+- alleen webpki direct; niet via rustls, reqwest of de draaiende app; geen intrekking (`None`);
+- één vorm van misvorming (NULL); een dubbele SCT-extensie in een tussencertificaat is niet getest.
+
+### L4: de telling van libsodium-symbolen, reproduceerbaar
+
+§200 punt 4 zegt dat de lijst "byte-gelijk aan die van de sessie van §199" is. Die eerdere lijst staat niet in de repo;
+dat is dus niet na te gaan. In plaats daarvan de commando's en uitkomsten. Twee schone debugbuilds in lege doelmappen
+(`CARGO_TARGET_DIR=<lege map> cargo build --locked --offline` in `desktop/src-tauri`, beide exit 0):
+
+```
+LIB=<doelmap>/debug/build/libsodium-sys-stable-*/out/installed/lib/libsodium.a
+BIN=<doelmap>/debug/spankwallet-desktop
+nm --defined-only "$LIB" | awk '$2=="T"{print $3}' | sort -u > sodium_T.txt   # 866
+nm "$BIN" | awk '$2 ~ /^[Tt]$/ {print $3}' | sort -u > bin_Tt.txt             # 76435
+nm "$BIN" | awk '$2=="T"{print $3}' | sort -u > bin_T.txt                     # 60699
+comm -12 sodium_T.txt bin_Tt.txt | wc -l                                      # 39
+comm -12 sodium_T.txt bin_T.txt | wc -l                                       # 19
+comm -12 sodium_T.txt bin_Tt.txt | sha256sum                                  # 41755a40…cd9829bb3
+```
+
+Uitkomst in beide builds gelijk: 39 gemeenschappelijk, waarvan 19 als `T` en 20 als `t` in het programma (geen naam
+komt als beide voor). De sha256 van de lijst van 39 namen is in beide builds
+`41755a40d1fc53a70bff82cb7a0339ea7064444157c2fbcbd9f5ca8cd9829bb3`. `.libs/libsodium.a` en
+`installed/lib/libsodium.a` zijn per build byte-gelijk (`cmp`). De 19 met `T`: `argon2_fill_segment_neon`,
+`blake2b_compress_ref`, `crypto_core_salsa20`, `crypto_verify_16`, `crypto_verify_32`, `randombytes_buf`,
+`randombytes_stir`, `sodium_allocarray`, `sodium_free`, `sodium_init`, `sodium_malloc`, `sodium_memcmp`,
+`sodium_memzero`, `sodium_misuse`, `sodium_mlock`, `sodium_mprotect_noaccess`, `sodium_mprotect_readonly`,
+`sodium_mprotect_readwrite`, `sodium_munlock`.
+
+### L5: objectgroottes hangen af van het buildpad
+
+**Opzet.** De twee builds uit L4 met doelmappen die alleen in de laatste mapnaam verschillen: `tA` (2 tekens) en
+`tB_een_veel_langer_doelpad_voor_de_vergelijking` (47 tekens). Per build `ar x` van `libsodium.a` (139 objecten),
+daarna `stat -c %s` en `size` per object.
+
+| object | bytes, pad A | bytes, pad B | text (A en B) |
+|---|---|---|---|
+| `chacha20_dolbeau-avx512.o` | 3096 | 3136 | 0 |
+| `salsa20_xmm6int-avx512.o` | 3088 | 3136 | 0 |
+| `keccak1600_armsha3.o` | 3080 | 3120 | 0 |
+| `stream_chacha20.o` | 18464 | 18504 | 1552 |
+| `stream_salsa20.o` | 10632 | 10680 | 648 |
+| `chacha20_ref.o` | 22224 | 22272 | 5008 |
+| `salsa20_ref.o` | 9000 | 9048 | 1404 |
+| `keccak1600.o` | 9080 | 9120 | 444 |
+| `keccak1600_ref.o` | 120744 | 120784 | 75260 |
+
+**Resultaat.** Alle 33 objecten met chacha20, salsa20 of keccak in de naam zijn in B 40 tot 48 bytes groter; `text`
+is overal gelijk. Na `objcopy --strip-debug -R .comment` zijn alle 139 objecten van A en B byte-gelijk. Het verschil
+zit dus in de debuginfo, waarin het buildpad staat (`strings` van `stream_chacha20.o` bevat de doelmap). §200 punt 3
+gaf 3104 en 3096 bytes voor de AVX-512-objecten; dat is een derde pad met andere waarden. Bestandsgroottes van
+objecten gelden daarom alleen voor één buildpad; `text` en de inhoud zonder debuginfo niet. De waarde voor keccak, die
+in §200 openstond: `keccak1600_armsha3.o` is 3080 bytes (pad A) of 3120 bytes (pad B), met text 0 en 7 debugsecties
+(`readelf -S -W | grep -c debug`). De sha256 van `libsodium.a` verschilt ook tussen A en B (`edf0f0ad…` en
+`7a826ca0…`). Dat past bij het open punt uit §200 ("waarom de sha256 tussen twee builds verschilt"), maar of het pad
+de enige oorzaak is (en niet ook tijdstempels in het archief), is niet nagegaan.
+
+### L6: één te lange regel in §200
+
+`python3` over `STATUS.md`, regels vanaf 19970 met meer dan 120 tekens: alleen regel 20072 (200 tekens, 202 bytes),
+in §200 punt 2 (de regel met `zstd_v01.c:5-8`). Die regel is niet aangepast. De langste regel in deze sectie is na het
+schrijven gemeten (zie Controles).
+
+### L7: voorbehoud bij de gedragstabel van §200 punt 1
+
+De tabel "Gemeten gedrag" in §200 punt 1 geldt alleen voor zelfgemaakte, self-signed certificaten
+(`openssl req -x509`) en alleen voor het parseren (`EndEntityCert::try_from`). Handtekening, keten en anker zijn daar
+niet gecontroleerd. Bij de rij "SCT, twee keer" is na het ondertekenen een byte gewijzigd, dus is de handtekening
+zeker ongeldig. Of de andere certificaten daar een geldige eigen handtekening hadden, is nu niet na te gaan (ze staan
+niet in de repo); voor de uitkomst van die tabel maakt het niet uit, omdat de handtekening niet werd gecontroleerd.
+De rij "Helius-eindcertificaat" is wel een echt certificaat, maar ook daar alleen geparseerd; de ketenverificatie
+staat in de alinea "Ons TLS-pad". L3 hierboven vult dit aan met geldig ondertekende ketens.
+
+### M: wortelcertificaten in webpki-roots 1.0.12 (meting, geen codewijziging)
+
+**Commando.** Een python-script (`python3 -I`, `cryptography` 41.0.7) leest de 112 `TrustAnchor`-items uit
+`webpki-roots-1.0.12/src/lib.rs`, parseert het PEM-certificaat in het commentaar boven elk item met
+`x509.load_pem_x509_certificate` en vergelijkt de SPKI daarvan (zonder de buitenste SEQUENCE-kop) met de bytes van
+`subject_public_key_info` die werkelijk worden gecompileerd: 112 van 112 gelijk. Het sleuteltype is bovendien uit de
+gecompileerde bytes zelf bepaald (OID rsaEncryption of id-ecPublicKey) en kwam overal overeen.
+
+| sleuteltype | aantal |
+|---|---|
+| RSA 2048 | 20 |
+| RSA 4096 | 53 |
+| ECC P-256 | 3 |
+| ECC P-384 | 35 |
+| ECC P-521 | 1 |
+| totaal | 112 (73 RSA, 39 ECC) |
+
+Eén wortel heeft `name_constraints` (`grep -c 'name_constraints: Some'`: 1).
+
+**Helius-keten.** Opnieuw opgehaald op 2026-11-30 om 20:05:55 UTC met `openssl s_client -connect
+devnet.helius-rpc.com:443 -servername devnet.helius-rpc.com -showcerts` (alleen de handshake, geen API-aanroep, geen
+sleutel): ongewijzigd ten opzichte van §200. `*.helius-rpc.com` (geldig tot 2026-12-22 11:52:12 GMT) ← Let's Encrypt
+YE1 ← ISRG Root YE ← ISRG Root X2 (door ISRG Root X1 kruisgetekend), `Verify return code: 0`. In webpki-roots 1.0.12:
+ISRG Root X2 is ECC P-384 (geldig tot 2040-09-17), ISRG Root X1 is RSA 4096 (geldig tot 2035-06-04).
+
+Proefprogramma met `rustls-webpki` 0.103.17 en `webpki-roots` 1.0.12, `verify_for_usage` met de drie
+tussencertificaten van de server en `verify_is_valid_for_subject_name("devnet.helius-rpc.com")`:
+
+| ankerset | uitkomst | anker | tussencertificaten in het pad |
+|---|---|---|---|
+| alle 112 | Ok | ISRG Root X2 | 2 |
+| X1 + X2 | Ok | ISRG Root X2 | 2 |
+| alleen X1 | Ok | ISRG Root X1 | 3 (via de kruisgetekende X2) |
+| alleen X2 | Ok | ISRG Root X2 | 2 |
+
+**Betekenis van een beperking tot ISRG X1 en X2 voor de RPC-verbinding (feiten, geen keuze).**
+- Veiligheid: dan kunnen nog 2 in plaats van 112 wortels een certificaat voor de RPC-host laten vertrouwen. Een
+  verkeerd uitgegeven certificaat onder een van de andere 110 wordt dan geweigerd. CT helpt hier niet (L1).
+- Beschikbaarheid: de huidige keten werkt met X1 + X2 (gemeten). Stapt de host over op een certificaat van een andere
+  CA, of verandert Let's Encrypt de keten zodat die niet meer op X1 of X2 eindigt, dan verbindt de app niet meer
+  totdat er een nieuwe build is. De URL ligt vast in de code (§199 A3 d), dus er is geen andere host om op terug te
+  vallen. Het eindcertificaat verloopt op 2026-12-22; welke CA de host daarna gebruikt, is niet te voorspellen.
+- Techniek: `rpc.rs:53` gebruikt `RpcClient::new`; `solana-rpc-client` 2.3.13 bouwt dan zelf een `reqwest::Client`
+  (`http_sender.rs:52`). Er bestaan `HttpSender::new_with_client` (`:64`) en `RpcClient::new_sender`
+  (`rpc_client.rs:218`). Hoe de beperkte wortelset in een eigen `reqwest::Client` komt en of dat een `Cargo.toml`-
+  wijziging vraagt, is niet nagegaan.
+
+### Controles van deze ronde
+
+| controle | resultaat |
+|---|---|
+| `git diff --stat` (commit 1) | alleen `STATUS.md`, 0 verwijderd |
+| `git diff -- '*.lock'` | leeg |
+| `git status --porcelain` na de builds | leeg |
+| langste regel in deze sectie (`python3`, tekens) | 120; geen regel boven 120 |
+
+Cargo- en npm-suites zijn voor deze commit niet gedraaid, omdat alleen `STATUS.md` verandert; zie het tweede commit
+van deze ronde voor `desktop/index.html`.
+
+### Niet vastgesteld
+
+- Of CA's certificaten met een kritieke SCT-extensie uitgeven, en hoe browsers die behandelen.
+- Het gedrag van L3 via rustls, reqwest of de draaiende app; een dubbele SCT-extensie in een tussencertificaat.
+- Of de lijst van 39 namen gelijk is aan die van de sessie van §199 (die lijst staat niet in de repo).
+- Of het buildpad de enige oorzaak is van de verschillende sha256 van `libsodium.a`.
+- Licenties van andere crates dan de zstd-familie; of het programma als binary wordt verspreid.
+- Hoe een beperkte wortelset technisch in de RPC-client komt; welke CA de host na 2026-12-22 gebruikt.
+- x86_64, macOS en Windows: niet gebouwd.
+
+### Open besluiten voor Michel
+
+1. **Licenties van derden.** Of en hoe het programma de licentieteksten van derden meelevert (naamsvermelding, een
+   THIRD-PARTY-bestand in repo en/of bundel), of die lijst gegenereerd wordt (bijvoorbeeld `cargo-about`) en of er
+   een licentiecontrole in CI komt (bijvoorbeeld `cargo-deny`). Vervangt open besluit 1 van §200. Hier is geen keuze
+   gemaakt.
+2. **Wortels van de RPC-verbinding beperken tot ISRG X1 en X2:** ja of nee (zie M voor de afweging tussen kleiner
+   vertrouwen en beschikbaarheid bij een CA-wissel van de host).
+3. **§200 niet herschrijven.** De punten L1 tot en met L7 staan hier als aanvulling; §200 en zijn commit blijven
+   zoals ze zijn, ook de lange regel 20072.
+
+**Stand.** Twee commits op `tekstronde-2026-11` (deze sectie, daarna `desktop/index.html`), niet gepusht. De
+beoordeling volgt in een verse sessie.

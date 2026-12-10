@@ -20597,3 +20597,82 @@ heeft dus kennelijk na §201 gepusht. Er is niet gefetcht; de stand op de remote
 niet aangepast.
 
 **Stand.** Eén commit op `tekstronde-2026-11` (`Cargo.lock` en deze sectie), niet gepusht. Pushen doet Michel.
+
+## 203. npm: ws bijgewerkt (GHSA-37g9-w4hg-h9qr, Dependabot-meldingen 66 t/m 71) (2026-12-10)
+
+**Samenvatting.** In de drie npm-lockbestanden (`package-lock.json`, `client/package-lock.json` en
+`desktop/package-lock.json`) is `ws` bijgewerkt van 7.5.13 naar 7.5.14 en van 8.21.3 naar 8.23.0. Dit lost advies
+GHSA-37g9-w4hg-h9qr op. Michel heeft de update zelf uitgevoerd in een gewone terminal. Deze sessie (Claude, op branch
+`tekstronde-2026-11` vanaf HEAD `d39ed8fd0d3be17ac2ca35f1a81e2e8a487881f5`) heeft de diff gecontroleerd, opnieuw
+gemeten en deze sectie geschreven. De sessie had geen netwerk. Alleen de drie lockbestanden en deze sectie veranderen;
+de `package.json`-bestanden, `desktop/src-tauri/` (ook `Cargo.lock`), `programs/` en `admin/` blijven ongewijzigd.
+Metingen op 2026-12-10 op deze machine (aarch64, node v24.22.1, npm 11.19.1). De ruwe logs staan buiten de repo in
+`/tmp/b-klein-2/`.
+
+### Wat en waarom
+
+GHSA-37g9-w4hg-h9qr (`ws`): automatische pong-antwoorden zijn niet begrensd, waardoor het geheugen kan opraken. Ernst
+high, CVSS 7.5. Volgens GitHub Dependabot stond het advies open in zes meldingen (#66 t/m #71): `ws` 7.x en 8.x, elk in
+de root, `client/` en `desktop/`. `ws` komt alleen indirect binnen via `@solana/web3.js` 1.98.4:
+- `jayson` 4.3.0 (en via `isomorphic-ws` 4.0.1) gebruikt `ws` 7.x (`node_modules/ws`);
+- `rpc-websockets` 9.3.9 gebruikt `ws` 8.x (`node_modules/rpc-websockets/node_modules/ws`).
+
+Impact: het gaat om beschikbaarheid (geheugenuitputting van het proces dat de WebSocket-verbinding open heeft). Het
+advies raakt geen sleutels en geen ondertekening.
+
+### Voor en na per lockbestand
+
+| lockbestand | `ws` 7.x | `ws` 8.x | sha256 na de update |
+|---|---|---|---|
+| `package-lock.json` | 7.5.13 → 7.5.14 | 8.21.3 → 8.23.0 | `8e799d14986c12645afa6a6df5bdd39bfb55bd437695797eaa7d617f412875d9` |
+| `client/package-lock.json` | 7.5.13 → 7.5.14 | 8.21.3 → 8.23.0 | `72dd0ce256421adf9509c9e3cfa051fe667b7fd58151e5577648736200be151b` |
+| `desktop/package-lock.json` | 7.5.13 → 7.5.14 | 8.21.3 → 8.23.0 | `baed52dc1a2cc2a8dba2c23f4d236cd01758deff3ceaea78250f26033a684a6b` |
+
+Per bestand bevat de diff (`git diff -U0`) twee hunks van drie regels: 6 regels eraf en 6 erbij, alleen `version`,
+`resolved` en `integrity` in de blokken `node_modules/rpc-websockets/node_modules/ws` en `node_modules/ws`. Er zijn geen
+andere pakketten geraakt, geen `dependencies`-lijsten gewijzigd en `lockfileVersion` is ongewijzigd. De toegevoegde
+regels zijn in de drie bestanden gelijk (sha256 van de zes `+`-regels per bestand is drie keer
+`2e2233a91b3a25de4eb47f7cd38d25ce4f317c88a868918916ed0ad03c4532cb`). Nieuwe `integrity`-waarden:
+- 7.5.14: `sha512-u9Oi2nQ8SZnTUAf6spLLKF5TyqoG3Nbbrd4ai6Sjo4P24bycDewhQqtNMIg4bFpnpH/TD4qk4IuAVhT0HIIqug==`
+- 8.23.0: `sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==`
+
+### Methode en 14-dagenregel
+
+Michel heeft in de repo-root, in `client/` en in `desktop/` `npm update ws --before=2026-11-26 --ignore-scripts`
+gedraaid. Door `--before` kiest npm alleen versies die vóór 2026-11-26 zijn gepubliceerd; zo geldt de 14-dagenregel.
+Door `--ignore-scripts` zijn geen installatiescripts uitgevoerd. Publicatiedata volgens Michel (opgevraagd met
+`npm view`, gegevens van buiten; deze sessie heeft ze niet zelf gecontroleerd): 7.5.14 en 8.23.0 beide op 2026-11-12.
+De nieuwere versies 7.5.15, 8.23.1 en 8.23.2 zijn bewust niet gebruikt, omdat ze jonger zijn dan 14 dagen.
+
+### Wat bewust niet is gedaan: melding #72 (glob)
+
+Melding #72 (GHSA-c6wh-w8c3-cv3g, `glob`, medium) blijft bewust open. `glob` 8.1.0 komt alleen binnen via `mocha`
+10.8.2 in de repo-root (`npm ls glob`: `mocha@10.8.2` → `glob@8.1.0`, ongewijzigd). Redenen:
+- de patch (14.0.6) is een andere hoofdversie dan `mocha` vraagt;
+- het is alleen development-tooling, niet in de geleverde code;
+- de aanval vraagt accolades in het pad plus een absolute ignore-regel.
+
+### Voor en na
+
+| controle | voor (HEAD `d39ed8f`, gemeten door een beoordelaar) | na (deze sessie) |
+|---|---|---|
+| `npm run test:unit` (repo-root) | 393 passing | 393 passing, 0 failing, exit 0 |
+| `tsc --noEmit` in `desktop/` | exit 0 | exit 0, geen uitvoer |
+| `tsc --noEmit` in `client/` | exit 0 | exit 0, geen uitvoer |
+| `npm ls ws` (root, `client/`, `desktop/`) | 7.5.13 en 8.21.3 (volgens de lockbestanden op HEAD) | 7.5.14 en 8.23.0 in alle drie |
+| `node_modules/ws/package.json` (alle drie) | [ONBEKEND: niet gemeten vóór de update] | 7.5.14 |
+| `node_modules/rpc-websockets/node_modules/ws/package.json` (alle drie) | [ONBEKEND: niet gemeten vóór de update] | 8.23.0 |
+| `desktop/src-tauri/Cargo.lock` sha256 | `be05061d…336088f3` | `be05061d…336088f3`, ongewijzigd |
+
+`git diff --stat HEAD -- desktop/src-tauri` is leeg. Er zijn geen Rust-tests gedraaid. `tsc` is gedraaid met
+`npx --no-install`. Deze sessie heeft niets geïnstalleerd en geen `npm audit` gedraaid (dat vraagt netwerk).
+
+### Stand van de open meldingen
+
+Na de push van `d39ed8f` meldde GitHub Dependabot 7 open meldingen: 6 voor `ws`, 1 voor `glob`; alle zeven npm, geen
+Rust. Lokaal wijst `origin/main` naar `d39ed8fd0d3be17ac2ca35f1a81e2e8a487881f5` (`git rev-parse origin/main`, zonder
+fetch). Na de push van deze commit wordt 1 open melding verwacht (#72, `glob`). Dat is niet gemeten: het wordt pas
+zichtbaar na de push en nadat GitHub de meldingen heeft ververst.
+
+**Stand.** Eén commit op `tekstronde-2026-11` (de drie npm-lockbestanden en deze sectie), niet gepusht. Pushen doet
+Michel.

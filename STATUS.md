@@ -20526,3 +20526,74 @@ van deze ronde voor `desktop/index.html`.
 
 **Stand.** Twee commits op `tekstronde-2026-11` (deze sectie, daarna `desktop/index.html`), niet gepusht. De
 beoordeling volgt in een verse sessie.
+
+## 202. Afhankelijkheden: url, form_urlencoded en cookie bijgewerkt (RUSTSEC-2026-0592, RUSTSEC-2026-0594) (2026-12-10)
+
+**Samenvatting.** In `desktop/src-tauri/Cargo.lock` zijn drie pakketten bijgewerkt vanwege twee adviezen:
+RUSTSEC-2026-0592 (url) en RUSTSEC-2026-0594 (cookie). `cargo audit` meldt daarna 5 kwetsbaarheden in plaats van 7;
+deze twee zijn weg. Uitgevoerd in een lokale sessie (Claude) op branch `tekstronde-2026-11` vanaf HEAD
+`24ac897e82671ad9c83267b63af9e01312ec448b`. Michel heeft de twee `cargo update`-commando's zelf uitgevoerd (met
+netwerk); de sessie had geen netwerk en draaide cargo alleen met `--locked --offline`. Alleen `Cargo.lock` en deze
+sectie veranderen; `Cargo.toml`, `programs/` en `admin/` blijven ongewijzigd. Metingen op 2026-12-10 op deze machine
+(aarch64, rustc 1.97.1, cargo-audit 0.22.2, node v24.22.1). De ruwe logs staan buiten de repo in `/tmp/b-klein-1/`
+(`voor/` en `na/`).
+
+### Wat is bijgewerkt en waarom
+
+| pakket | voor | na | reden |
+|---|---|---|---|
+| `url` | 2.5.8 | 2.5.9 | RUSTSEC-2026-0592 |
+| `form_urlencoded` | 1.2.2 | 1.2.3 | afhankelijkheid van `url`, gaat mee met de update |
+| `cookie` | 0.18.2 | 0.18.3 | RUSTSEC-2026-0594 |
+
+De diff van `Cargo.lock` (6 regels erbij, 6 eraf) bevat alleen nieuwe `version`- en `checksum`-regels voor deze drie
+pakketten. Er zijn geen andere pakketten geraakt en geen `dependencies`-lijsten gewijzigd. sha256 van `Cargo.lock`:
+voor `135eb188df11a96d51006024b88354b4f3237f155d786147035c55ea4a98939c`, na
+`be05061d97d0c705953d8187690c7ce6885bbdf8ef0ab75863274538336088f3`.
+
+**14-dagenregel.** De nieuwe versies zijn ouder dan 14 dagen. Publicatiedata volgens de opdracht van deze ronde:
+`url` 2.5.9 op 2026-11-20, `form_urlencoded` 1.2.3 op 2026-11-20 en `cookie` 0.18.3 op 2026-11-23. Deze sessie
+heeft die data niet zelf opgezocht, omdat er geen netwerk was.
+
+### Wat bewust niet is gedaan
+
+`zstd` blijft op 0.13.5, met `zstd-safe` 7.4.1 en `zstd-sys` 2.1.3+zstd.1.5.7 (na de update zo in `Cargo.lock`
+gecontroleerd). Volgens de dry-run trekt `zstd` 0.13.6 `zstd-sys` 2.2.0+zstd.1.6.0 mee. Dat is een nieuwe
+minorversie van de C-bibliotheek, en geen advies vraagt erom. Opnieuw bekijken als er een advies voor de zstd-familie
+komt, of als een nieuwe versie alleen het Rust-pakket verandert en de C-bibliotheek niet.
+
+### Voor en na
+
+| controle | voor (HEAD `24ac897`) | na (nieuwe `Cargo.lock`) |
+|---|---|---|
+| `cargo check --locked --offline` | exit 0 | exit 0 |
+| `cargo test --locked --offline` | 25 passed, 0 failed, 0 ignored | 25 passed, 0 failed, 0 ignored |
+| testnamen (`diff` van de gesorteerde lijsten) | 25 | 25, identiek |
+| `cargo audit --no-fetch --stale` | 7 kwetsbaarheden | 5 kwetsbaarheden |
+| RUSTSEC-2026-0592 (`url`) | gemeld | weg |
+| RUSTSEC-2026-0594 (`cookie`) | gemeld | weg |
+| `npm run test:unit` (repo-root) | niet gedraaid | 393 passing, exit 0 |
+| `tsc --noEmit` in `desktop/` | niet gedraaid | exit 0, geen uitvoer |
+| `tsc --noEmit` in `client/` | niet gedraaid | exit 0, geen uitvoer |
+
+`cargo audit` meldt voor en na ook 25 toegestane waarschuwingen. Het gebruikt de lokale advisory-database zonder
+die bij te werken (`--no-fetch --stale`). Volgens de vorige ronde is die database van 2026-12-01 (18:08). Deze sessie
+heeft die datum niet zelf gemeten. npm en `tsc` zijn alleen na de update gedraaid, als controle op regressie. Er is
+niets geïnstalleerd; `node_modules` was al aanwezig in de root, `desktop/` en `client/`.
+
+### Open punt: de vijf resterende adviezen
+
+Deze vallen buiten deze ronde en zijn niet onderzocht:
+- `crypto-bigint` 0.5.5: RUSTSEC-2026-0387
+- `curve25519-dalek` 3.2.0: RUSTSEC-2024-0344 en RUSTSEC-2026-0620
+- `curve25519-dalek` 4.1.3: RUSTSEC-2026-0620
+- `ed25519-dalek` 1.0.1: RUSTSEC-2022-0093
+
+### Correctie op §201
+
+De Stand-regel van §201 zegt dat de twee commits "niet gepusht" zijn. In deze sessie wijst de lokale ref `origin/main`
+naar `24ac897e82671ad9c83267b63af9e01312ec448b`, de HEAD waarop deze ronde begon (`git rev-parse origin/main`). Michel
+heeft dus kennelijk na §201 gepusht. Er is niet gefetcht; de stand op de remote zelf is niet gecontroleerd. §201 is
+niet aangepast.
+
+**Stand.** Eén commit op `tekstronde-2026-11` (`Cargo.lock` en deze sectie), niet gepusht. Pushen doet Michel.

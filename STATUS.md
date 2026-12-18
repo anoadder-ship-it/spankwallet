@@ -20676,3 +20676,196 @@ zichtbaar na de push en nadat GitHub de meldingen heeft ververst.
 
 **Stand.** Eén commit op `tekstronde-2026-11` (de drie npm-lockbestanden en deze sectie), niet gepusht. Pushen doet
 Michel.
+
+## 204. Ronde B-prime-1: Solana 3.x in de desktop-app (solana-sdk 3.0.0, solana-rpc-client 3.1.14, solana-secp256r1-program 3.0.0) (2026-12-17)
+
+**Samenvatting.** De drie directe Solana-afhankelijkheden van `desktop/src-tauri` gaan van 2.x naar 3.x, met
+`five8_core` 1.0.0 als enige `five8_core` in de lock. Daarmee verdwijnen `ed25519-dalek` 1.0.1 en
+`curve25519-dalek` 3.2.0 uit de lock. `cargo audit` meldt daarna 2 kwetsbaarheden in plaats van 5, zonder nieuwe
+meldingen. Eén compileerfout in eigen code (`challenge.rs:15`) is opgelost met de publieke API. De transactiebytes zijn
+voor en na byte-gelijk (eigen tijdelijke test, zie hieronder). Michel besloot op 2026-12-02 tot deze ronde. Uitgevoerd in
+een lokale sessie (Claude) op branch `tekstronde-2026-11` vanaf HEAD `3f2ddebada0bb698b04d24e004b4cd44ca7fa321`
+(lokaal gelijk aan `origin/main`, zonder fetch). Alleen `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/Cargo.lock`,
+`desktop/src-tauri/src/challenge.rs` en deze sectie veranderen; `programs/`, `admin/`, `client/`, de root en de
+npm-lockbestanden niet. Cargo draaide alleen offline; er is niets via het netwerk opgehaald. Metingen van 2026-12-17
+23:38 tot 2026-12-18 (lokale tijd) op deze machine (de Spark: aarch64, rustc 1.97.1 (8bab26f4f 2026-07-14), cargo
+1.97.1, cargo-audit 0.22.2, node v24.22.1), met `CARGO_TARGET_DIR=/tmp/spank-b2-target`. Logs en metingen staan buiten
+de repo in `~/spankwallet-b2-bewijs-2026-12-17/` (met `SHA256SUMS`). De memo van het onderzoek van 2026-12-01
+(`/tmp/onderzoek-harde-punten/memo.md`) bestond niet meer; deze ronde is zonder die memo gedaan.
+
+### Wat is veranderd
+
+`Cargo.toml` (3 regels):
+
+| regel voor | regel na | waarom |
+|---|---|---|
+| `solana-sdk = "2"` | `solana-sdk = "3"` | doel van de ronde; via `solana-keypair` 2.x kwam `ed25519-dalek` 1.0.1 binnen |
+| `solana-rpc-client = "2"` | `solana-rpc-client = "3"` | moet bij `solana-sdk` 3 passen (zelfde typen `Pubkey`, `Hash`, `Transaction`) |
+| `solana-secp256r1-program = "2"` | `solana-secp256r1-program = "3"` | idem: `Instruction` moet hetzelfde type zijn als in `solana-sdk` 3 |
+
+Er zijn geen andere directe `solana-*`-afhankelijkheden; geen `solana-program` of `solana-client` toegevoegd. `p256`
+blijft op 0.13 (0.13.2).
+
+`Cargo.lock`: twee stappen, beide offline. (1) `cargo tree --offline --depth 0` na de `Cargo.toml`-wijziging: cargo
+lost alleen opnieuw op wat de nieuwe eisen nodig hebben en houdt de rest vast. (2) `cargo update --offline -p
+five8_core@0.1.2 --precise 1.0.0`: na stap 1 stonden `five8_core` 0.1.2 en 1.0.0 er allebei in, omdat `five8` 1.0.0
+`five8_core` `>=0.1.1,<2` accepteert en cargo de bestaande 0.1.2 vasthield. Na stap 2 staat alleen 1.0.0 erin; verder
+veranderde er niets. Dezelfde twee stappen zijn eerst in een weggooikopie (`/tmp/spank-b2-plan/`) gedaan; de lock in de
+repo is daarmee byte-gelijk (sha256 `d6d8c79bd5404ada5a966e01e2ee5637083f263c51a54ad27476e3faa958327c`). Omvang:
+805 → 786 pakketversies; 110 namen met een andere versieset, 36 nieuwe namen, 52 verdwenen namen; 141 nieuwe
+naam@versie-paren, alle uit crates.io. `git diff --numstat`: 976 regels erbij, 1238 eraf. Kern:
+
+| pakket | voor | na |
+|---|---|---|
+| `solana-sdk` | 2.3.1 | 3.0.0 |
+| `solana-rpc-client` | 2.3.13 | 3.1.14 |
+| `solana-secp256r1-program` | 2.2.4 | 3.0.0 |
+| `solana-program` / `solana-message` / `solana-transaction` | 2.3.0 / 2.4.0 / 2.2.3 | 3.0.0 / 3.1.0 / 3.1.0 |
+| `solana-keypair` / `solana-signature` | 2.2.3 / 2.3.0 | 3.1.2 / 3.6.0 |
+| `solana-keccak-hasher` | 2.2.1 | 3.1.0 |
+| `solana-hash` | 2.3.0 | 3.1.0 en 4.7.0 (3.1.0 herexporteert 4.x) |
+| `five8` / `five8_core` / `five8_const` | 0.2.1 / 0.1.2 / 0.1.4 | 1.0.0 / 1.0.0 / 1.0.0 |
+| `ed25519-dalek` | 1.0.1 en 2.2.0 | 2.2.0 |
+| `curve25519-dalek` | 3.2.0 en 4.1.3 | 4.1.3 |
+| nieuw: `solana-ed25519` | - | 0.2.4 (via `solana-signature` 3.6.0, feature `verify`) en 0.3.0 (via `solana-address` 2.9.1, feature `curve25519`) |
+
+Verdwenen buiten Solana onder meer: `atty`, `derivative`, `humantime`, `libsecp256k1` (en `-core`, `-gen-*`),
+`memmap2` 0.5.10, `number_prefix`, `rand` 0.7.3, de `ark-*`-crates en `borsh` 0.10. Alle wijzigingen buiten de
+`solana-`/`spl-`/`agave-`-crates zijn transitieve gevolgen; er is geen los pakket buiten het plan bijgewerkt
+(volledige lijst: `24-plan-lockdiff-def.txt` in de bewijsmap).
+
+`wincode` 0.6.3, `wincode-derive` 0.5.1 en `pastey` 0.2.3 staan nieuw in de lock, maar worden niet gecompileerd.
+`wincode` is een optionele feature van `solana-signature` 3.6.0 en `solana-address` 2.9.1 die hier niet aan staat;
+`wincode-derive` en `pastey` komen alleen via `wincode`. `cargo tree --offline --locked -i <naam> --target all -e all`
+geeft voor alle drie niets, en in `/tmp/spank-b2-target` staan er geen artefacten van. Hun checksums in de lock zijn
+gelijk aan de sha256 van de `.crate`-bestanden in de lokale cache (`~/.cargo/registry/cache/`).
+
+`challenge.rs:15` (enige compileerfout, E0616): `keccak::hashv(...)` geeft in 3.x `solana_hash::Hash` uit
+`solana-hash` 4.7.0, met een privéveld. `.0` is vervangen door `.to_bytes()`. In `solana-hash-4.7.0/src/lib.rs:167-169`
+is dat `pub const fn to_bytes(&self) -> [u8; HASH_BYTES] { self.0 }`: dezelfde 32 bytes, geen gedragsverandering.
+`cargo check --all-targets` gaf daarna geen fouten en geen waarschuwingen. Andere bronbestanden zijn niet aangepast.
+
+### 14-dagenregel
+
+Peildatum: uiterlijk 2026-12-03 (UTC) gepubliceerd. Gecontroleerd voor alle 141 nieuwe naam@versie-paren, met het veld
+`pubtime` uit de lokale crates.io-indexcache (`~/.cargo/registry/index/index.crates.io-*/.cache`). Dat is offline gedaan;
+de `created_at` van de crates.io-API is niet opgevraagd (geen netwerk). Uitkomst: 141 op tijd, 0 te jong, 0 onbekend,
+geen yanked. De jongste: `sha2` 0.11.3 (2026-11-30T15:13:54Z), `solana-address` 2.9.1 (2026-11-25), `solana-ed25519`
+0.3.0 (2026-11-25), `solana-account-info` 3.2.0 (2026-11-23). De offline resolutie kan alleen versies kiezen die al
+lokaal stonden (gedownload bij het onderzoek van 2026-12-01). Of die gelijk is aan de resolutie van dat onderzoek, is
+niet vast te stellen zonder de memo.
+
+### Voor en na
+
+| controle | voor (HEAD `3f2ddeb`) | na |
+|---|---|---|
+| `cargo check --locked --offline` | exit 0 | exit 0, geen waarschuwingen |
+| `cargo test --locked --offline` | 25 passed, 0 failed | 25 passed, 0 failed; namen en uitkomsten identiek (`diff`) |
+| `challenge::tests::matches_typescript_reference_implementation` | ok | ok (apart gedraaid, `--exact`) |
+| `secp256r1::tests::der_to_raw_low_s_roundtrip_and_precompile_layout` | ok | ok (apart) |
+| `fee_payer::tests::setup_commit_reload_unlock_roundtrip_and_signature_is_valid` | ok | ok (apart) |
+| `cargo audit --no-fetch` | 5 kwetsbaarheden, 25 waarschuwingen | 2 kwetsbaarheden, 17 waarschuwingen; geen nieuwe |
+| `cargo build --locked --offline` (debug, app) | exit 0 | exit 0 |
+| bytevergelijking (zie hieronder) | `voor.hex` | `na.hex`, byte-gelijk |
+| `npm run test:unit` (repo-root) | 393 passing, exit 0 | 393 passing, exit 0 |
+| `tsc --noEmit` in `desktop/` en `client/` | exit 0 | exit 0 |
+
+`rpc::tests::rpc_client_reaches_real_devnet` nam voor en na het pad zonder sleutel (geen `HELIUS_API_KEY` in de build):
+er is geen netwerkverbinding gemaakt en de 3.x-RPC-client is dus niet tegen een echte server getest. De debugbinary
+groeide van 383.082.104 naar 405.611.808 bytes (niet verder onderzocht).
+
+Weg uit de audit: `curve25519-dalek` 3.2.0 (RUSTSEC-2024-0344, RUSTSEC-2026-0620), `ed25519-dalek` 1.0.1
+(RUSTSEC-2022-0093), en de waarschuwingen voor `atty` (2), `derivative`, `humantime`, `libsecp256k1`, `memmap2` en
+`rand` 0.7.3. Over: `crypto-bigint` 0.5.5 (RUSTSEC-2026-0387) en `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620). De
+advisory-database is van 2026-12-01 (commit `8b46c1ad`, 18:08 +01:00) en is niet bijgewerkt.
+
+**Bytevergelijking.** Een tijdelijke testmodule onderaan `src/execute.rs` (de modules zijn privé, dus een bestand in
+`tests/` kan er niet bij) bouwde met vaste nepsleutels en nepdata dezelfde stappen als `execute_action`: payload en
+challenge, de vault- en passkeys-PDA's, `signed_message` (authenticatorData || SHA-256(clientDataJSON)), een
+deterministische p256-handtekening (RFC 6979, testsleutel `[7u8; 32]`) met low-S, de secp256r1-instructie, de
+execute-instructie, de message (`Message::new_with_blockhash`, blockhash `[0x44; 32]`), een ed25519-handtekening van
+een nep-fee-payer (`[0x33; 32]`, `ed25519-dalek` 2 uit de dev-dependencies) en de volledige transactie in draadformaat
+(691 bytes). 20 regels hex, voor en na byte-gelijk (sha256 van beide bestanden
+`b4cfb61dc24d7c0b…`). De challenge in die uitvoer is gelijk aan de TS-referentievector. Het draadformaat is in de
+test met de hand samengesteld (aantal handtekeningen || handtekeningen || `message_data()`), omdat `bincode` geen
+directe afhankelijkheid is. De module is daarna verwijderd; `src/execute.rs` is gelijk aan HEAD.
+
+In de bron (`~/.cargo/registry/src/`, 2026-12-18) is nagelezen dat `bincode::serialize` van een `Transaction` in beide
+versies hetzelfde formaat geeft, dus ook hetzelfde als de hand-samengestelde vorm. `Transaction` is in
+`solana-transaction` 2.2.3 en 3.1.0 een serde-struct met `signatures` (`short_vec`) en `message`. `Signature` is in
+`solana-signature` 2.3.0 en 3.6.0 een `[u8; 64]` met `BigArray`, zonder lengteprefix. De legacy-`Message` heeft in
+`solana-message` 2.4.0 en 3.1.0 dezelfde velden met `short_vec`, en `Message::serialize` is daar zelf
+`bincode::serialize(self)`. De `short_vec`-codering (`serialize` en `ShortU16`) is gelijk in `solana-short-vec` 2.2.1
+(oude lock) en 3.3.0 (nieuwe lock). `serialize_and_encode` in `solana-rpc-client` 2.3.13 en 3.1.14 is tekstueel gelijk
+(`bincode::serialize`, daarna base58 of base64). Dat is gelezen, niet apart getest. Een onafhankelijke beoordelaar heeft
+dit ook nagelezen. Diens eigen extra bytetest (een transactie van 923 bytes met een dubbel account en een lange
+clientDataJSON, plus de base58-velden) was voor en na gelijk.
+
+### Bekende gedragsverandering: `get_account` kan in paniek raken (open punt)
+
+`prepare_execute_challenge` (`src/execute.rs:107-119`, een synchroon Tauri-commando) leest de wallet-account met
+`RpcClient::get_account`. In `solana-rpc-client` 2.3.13 loopt dat via `get_account_with_commitment` naar
+`get_account_with_config` (`src/nonblocking/rpc_client.rs:3584-3620`): een antwoord dat niet te decoderen is, geeft
+daar `None`, en `get_account` maakt daar de fout `AccountNotFound` van; bij ons wordt dat een `ExecuteError::RpcError`.
+In 3.1.14 roept `get_account_with_commitment` (`src/nonblocking/rpc_client.rs:3515-3538`) `get_ui_account_with_config`
+aan en daarna `ui_account.decode().expect(...)` (r.3532). `UiAccount::decode()` zelf is in
+`solana-account-decoder-client-types` 2.3.13 en 3.1.14 gelijk: `None` bij ongeldige base64 of zstd, bij een ander
+dataformaat dan binair (bijvoorbeeld JSON) en bij een `owner` die geen geldige pubkey is. Gevolg: een kapot of
+vijandig RPC-antwoord laat `prepare_execute_challenge` nu in paniek raken in plaats van een `RpcError` terug te geven.
+Of zo'n paniek de app laat afbreken of wordt opgevangen, is niet getest. Het gaat alleen om beschikbaarheid, niet om
+geld: dit commando tekent en verstuurt niets, en de RPC wordt al vertrouwd voor blockhash en saldo. Andere aanroepen
+van `get_account` zijn er in `src/execute.rs` niet.
+
+Een codefix komt in een aparte ronde (B-prime-2), vóór een eventuele push: `get_ui_account_with_config` aanroepen (in
+3.1.14 ook in de synchrone `RpcClient`, `src/rpc_client.rs:3081`) en zelf `decode()` doen, met een fout in plaats van
+een paniek als dat `None` geeft.
+
+### Aanvaarding van de twee resterende adviezen
+
+Herzieningsdatum voor beide: 2027-03-01, of eerder als er een fix of een nieuwe melding komt.
+
+**RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5, timingvariatie in bewerkingen die constant-time horen te zijn; gepatcht
+in >=0.7.6).** Komt binnen via `elliptic-curve` 0.13.8, van `p256` 0.13.2 (direct) en van `k256` 0.13.4. `k256` heeft
+twee paden: `iota-crypto` 0.23.2 ← `iota_stronghold` 2.1.0, en `solana-secp256k1-recover` 3.3.0 ← `solana-program`
+3.0.0 ← `solana-sdk` 3.0.0. Dat tweede pad vervangt `libsecp256k1`, dat `solana-secp256k1-recover` 2.2.1 in de oude
+lock gebruikte. Gemeten op 2026-12-18 met `cargo tree --offline --locked -i k256` en `-i crypto-bigint`, ook met
+`-e normal`; zelfde uitkomst (`71-cargo-tree-k256-bigint-h.log` in de bewijsmap). Het recover-pad werkt op publieke
+waarden (handtekening en hash) en de app roept het niet aan: `grep -rni secp256k1` in `desktop/src-tauri/src/` vindt
+niets. Het `p256`-pad verwerkt in de app alleen
+publieke waarden: `Signature::from_der`, `normalize_s` en `to_bytes` op een handtekening van de authenticator
+(`secp256r1.rs:17-25`); er wordt niet met `p256` getekend. Van Stronghold roepen wij alleen Ed25519-procedures aan
+(`GenerateKey`/`PublicKey`/`Ed25519Sign` met `KeyType::Ed25519`, `fee_payer.rs`). Niet vastgesteld: of Stronghold
+intern `k256`/`crypto-bigint` met geheimen gebruikt bij procedures die wij niet aanroepen. `p256` 0.14 is bewust niet
+gebruikt (lost dit advies niet op en verandert de low-S-logica).
+
+**RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, rekenfout in de AVX-512-backend).** Volgens het advies (lokale
+database) geldt het alleen op x86_64. Voor 4.0.0–4.1.3 is er geen aparte cfg-vlag nodig: het treft een build met een
+nightly-compiler op een CPU met `avx512ifma` en `avx512vl` (backend wordt tijdens het draaien gekozen). De workaround is
+bouwen met een stabiele compiler of `curve25519_dalek_backend="serial"`. Ergste effect volgens het advies: een geldige
+handtekening onder een door een aanvaller gekozen publieke sleutel lijkt ongeldig; geen sleutellek. Gemeten op deze
+machine: de buildscripts van `curve25519-dalek` in `/tmp/spank-b2-target` gaven `curve25519_dalek_backend="serial"` en
+geen `nightly`-cfg. Na deze lock is 4.1.3 de enige `curve25519-dalek`; gebruikt door `ed25519-zebra` 4.2.0 (Stronghold,
+het tekenen van de fee-payer), `ed25519-dalek` 2.2.0 (nu ook in de normale afhankelijkheden via `solana-keypair`
+3.1.2; onze code maakt geen `Keypair`), `solana-curve25519` 3.1.14 en `solana-zk-sdk` 4.0.0. De oorspronkelijke
+redenering klopt dus nog, met de nuance dat het voor 4.1.3 om nightly plus CPU gaat en niet om een cfg-vlag.
+
+Nieuw in deze lock zijn twee Anza-forks van `curve25519-dalek`: `solana-ed25519` 0.2.4 en 0.3.0. De advisory-database
+volgt ze niet onder de naam `curve25519-dalek`; een toekomstig dalek-advies wordt voor deze forks dus niet automatisch
+gemeld. In de bron (beide versies) gezien: alleen de backends `serial`, `avx2` en `packed_simd`, geen IFMA/AVX-512;
+`Scalar52::sub` gebruikt `conditional_add_l(Choice)`, het constant-time patroon van na RUSTSEC-2024-0344. Dat is gelezen,
+niet getest. Bij de herziening ook de forks bekijken.
+
+**Releasebuilds.** Met de stabiele compiler. De eerste release wordt op de Spark gebouwd (aarch64, rustc 1.97.1
+(8bab26f4f 2026-07-14)); RUSTSEC-2026-0620 is daar niet van toepassing. Bij een latere x86_64-, macOS- of
+Windows-release RUSTSEC-2026-0620 opnieuw controleren (compiler en backend in de builduitvoer).
+
+### Wat bewust niet is gedaan
+
+- `p256` 0.14 (zie boven).
+- `programs/`: sBPFv3/SIMD-0500 en de programma-toolchain zijn een aparte ronde.
+- Geen devnet-uitvoering: daarvoor is een sleutel nodig; Michel beslist daar apart over.
+- Geen `cargo audit` met een bijgewerkte database en geen crates.io-API-controle van de datums (geen netwerk).
+- Geen codefix voor de `get_account`-gedragsverandering (zie boven); die komt in B-prime-2, vóór een eventuele push.
+
+**Stand.** Niet gecommit. Wijzigingen in de werkboom: `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/Cargo.lock`,
+`desktop/src-tauri/src/challenge.rs` en deze sectie. Na een onafhankelijke beoordeling commit Michel zelf.

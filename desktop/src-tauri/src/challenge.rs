@@ -12,7 +12,7 @@ pub const SPANKWALLET_PROGRAM_ID: Pubkey =
     solana_sdk::pubkey!("9ma6vQVA71yUD6jqvyMuYXnMBYGoE7u9bTUbBYEMGBK9");
 
 pub fn build_expected_challenge(wallet: &Pubkey, domain: &[u8], payload: &[u8]) -> [u8; 32] {
-    keccak::hashv(&[SPANKWALLET_PROGRAM_ID.as_ref(), wallet.as_ref(), domain, payload]).0
+    keccak::hashv(&[SPANKWALLET_PROGRAM_ID.as_ref(), wallet.as_ref(), domain, payload]).to_bytes()
 }
 
 pub fn action_nonce_le_bytes(nonce: u64) -> [u8; 8] {

@@ -20869,3 +20869,134 @@ Windows-release RUSTSEC-2026-0620 opnieuw controleren (compiler en backend in de
 
 **Stand.** Niet gecommit. Wijzigingen in de werkboom: `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/Cargo.lock`,
 `desktop/src-tauri/src/challenge.rs` en deze sectie. Na een onafhankelijke beoordeling commit Michel zelf.
+
+## 205. Ronde B-prime-2: `get_account` geeft weer een fout in plaats van een paniek (2026-12-18)
+
+**Samenvatting.** Het open punt uit §204 ("Bekende gedragsverandering: `get_account` kan in paniek raken") is hiermee
+gesloten. `prepare_execute_challenge` leest de wallet-account nu via een nieuwe functie `lees_account`
+(`desktop/src-tauri/src/execute.rs:107-122`). Die vraagt hetzelfde verzoek als `RpcClient::get_account` in
+`solana-rpc-client` 3.1.14, maar doet `decode()` zelf. Een antwoord dat niet te decoderen is, geeft weer een
+`ExecuteError::RpcError` en geen paniek meer. Alleen `desktop/src-tauri/src/execute.rs` en deze sectie veranderen;
+`Cargo.toml` en `Cargo.lock` niet. Uitgevoerd in een lokale sessie (Claude) op branch `tekstronde-2026-11` vanaf HEAD
+`30a7020`. Cargo draaide alleen offline, met `CARGO_TARGET_DIR=/tmp/spank-b2-target`; er is niets via het netwerk
+opgehaald en er is geen RPC-server benaderd. Toolchain zoals in §204 (rustc 1.97.1, cargo 1.97.1, clippy 0.1.97,
+cargo-audit 0.22.2). Logs en metingen staan buiten de repo in `~/spankwallet-b2b-bewijs-2026-12-18/` (met
+`SHA256SUMS`).
+
+### De fix
+
+In 3.1.14 is `get_account` → `get_account_with_commitment(pubkey, self.commitment())`
+(`src/nonblocking/rpc_client.rs:3470-3475` en `3515-3538`): `RpcAccountInfoConfig { encoding: Some(Base64Zstd),
+commitment: Some(commitment), data_slice: None, min_context_slot: None }`, daarna `get_ui_account_with_config` en
+`ui_account.decode().expect("It should be impossible …")` (r.3532). `lees_account` bouwt dezelfde configuratie, met
+`rpc.commitment()` (de synchrone `RpcClient::commitment()`, `src/rpc_client.rs:704`, geeft die van de interne client
+door), roept de synchrone `get_ui_account_with_config` aan (`src/rpc_client.rs:3081`) en zet de uitkomst om:
+
+| antwoord | 2.3.13 (`get_account`) | 3.1.14 voor deze fix | na deze fix |
+|---|---|---|---|
+| verzoek mislukt (netwerk, HTTP, ongeldige JSON) | `RpcError` via `rpc_error_text` | idem | idem, ongewijzigd |
+| `value: null` (account bestaat niet) | `RpcError("AccountNotFound: pubkey=…")` | idem | idem, zelfde tekst |
+| account niet te decoderen | `RpcError("AccountNotFound: pubkey=…")` | paniek | `RpcError("AccountNotFound: pubkey=…: account niet te decoderen")` |
+| geldig account | `Ok(Account)` | idem | idem |
+
+Geen `expect` of `unwrap` op antwoorddata; geen nieuwe foutvariant. Bij een niet te decoderen account is de tekst
+aangevuld met `: account niet te decoderen`; het begin is gelijk aan 2.3.13. Niets in de app hangt aan de exacte tekst.
+`git grep -n AccountNotFound` buiten `STATUS.md` vindt drie bestanden: `desktop/src-tauri/src/execute.rs` (de twee
+teksten in `lees_account`, een commentaarregel en de tests), `client/src/huntPreview.ts` en
+`admin/vendor/chunk-IYJ5Z2CH.mjs`. De treffer in `huntPreview.ts` is `TokenAccountNotFoundError` van `@solana/spl-token`
+(import op r.2, `instanceof` op r.58); die heeft niets met deze fout te maken. De treffer in de gevendorde admin-chunk
+is de naam `AccountNotFound` in de lijst met `TransactionError`-namen van de Solana-bibliotheek; ook die leest deze
+tekst niet. `RpcError` komt buiten `execute.rs` alleen voor in de filtertest `execute_error_routes_are_redacted` in
+`rpc.rs` (r.605 en r.614). Die test controleert dat een API-sleutel uit de tekst van een `ExecuteError::RpcError` wordt
+gefilterd bij serialisatie en `Debug`, met een eigen testtekst; `AccountNotFound` komt erin niet voor. In `desktop/src`
+en `client/src` staat `RpcError` niet. De TypeScript-kant (`desktop/src/errorText.ts`) toont alleen `message`, en
+`errorKind` wordt alleen vergeleken met `WrongPasswordOrCorrupt` (`feePayerUnlockCard.ts:54`). De benodigde typen komen
+via bestaande afhankelijkheden: `RpcAccountInfoConfig` en `UiAccountEncoding` via `solana_rpc_client::api::config`
+(herexport van `solana-rpc-client-types` 3.1.14), `Account` via `solana_sdk::account`.
+
+### Rood voor groen
+
+Eerst is de aanroep ongewijzigd (`rpc.get_account`) in `lees_account` gezet en zijn zes tests in een nieuwe testmodule
+onderaan `execute.rs` geschreven, met de ingebouwde nepclient (`RpcClient::new_mock_with_mocks` met een `Mocks`-tabel
+voor `GetAccountInfo`) en vaste nepdata (wallet `[0x11; 32]`, owner `[0x22; 32]`):
+
+| test | rood (oude code) | groen (fix) |
+|---|---|---|
+| `lees_account_ongeldige_base64_geeft_rpc_error` | paniek | ok |
+| `lees_account_ongeldige_owner_geeft_rpc_error` | paniek | ok |
+| `lees_account_json_dataformaat_geeft_rpc_error` | paniek | ok |
+| `lees_account_value_null_geeft_account_not_found` | ok | ok |
+| `lees_account_geldig_account_geeft_data_lamports_owner` | ok | ok |
+| `lees_account_vraagt_zelfde_verzoek_als_get_account_with_commitment` | ok | ok |
+
+De paniek in de rode run (`10-rood.log`), drie keer: `panicked at …/solana-rpc-client-3.1.14/src/nonblocking/
+rpc_client.rs:3532:41: It should be impossible at this point for the account data not to be decodable. Ensure that the
+account was fetched using a binary encoding.` De tests zijn tussen rood en groen niet veranderd (`20-groen.log`).
+
+De laatste test gebruikt een eigen nep-`RpcSender` die verzoeken vastlegt (geen netwerk) en vergelijkt methode en
+parameters van `lees_account` met die van `get_account_with_commitment(pubkey, rpc.commitment())`. Ter controle is de
+fix tijdelijk veranderd (encoding `Base64`, en apart `commitment: None`): de test faalde beide keren
+(`25-mutatie-d.log`; een derde poging compileerde niet en telt niet). Daarna is het bestand teruggezet en met `cmp`
+gecontroleerd.
+
+In de onafhankelijke beoordeling zijn vier mutaties gemeten, in tijdelijke kopieën onder `/tmp` en niet in de repo. Elk
+maakt minstens een test rood:
+
+| mutatie in `lees_account` | rood |
+|---|---|
+| (a) encoding `Base64` in plaats van `Base64Zstd` | `…_vraagt_zelfde_verzoek_als_get_account_with_commitment` |
+| (b) `commitment: None` | `…_vraagt_zelfde_verzoek_als_get_account_with_commitment` |
+| (c) `value: null` laten falen met een `expect` in plaats van de `RpcError` | `…_value_null_geeft_account_not_found` en `…_vraagt_zelfde_verzoek_als_get_account_with_commitment` |
+| (d) `decode()` met `expect` in plaats van de `RpcError` | de drie decodeertests (`…_ongeldige_base64_…`, `…_ongeldige_owner_…`, `…_json_dataformaat_…`) |
+
+(a) en (b) zijn dezelfde twee mutaties als hierboven. De mutaties zijn geen deel van de testsuite.
+
+### Metingen
+
+| controle | uitkomst |
+|---|---|
+| `cargo check --locked --offline` | exit 0, geen waarschuwingen |
+| `cargo test --locked --offline` | 31 passed, 0 failed: de 25 tests uit §204 met dezelfde namen en uitkomsten (`diff` met de eindrun van §204), plus de 6 nieuwe |
+| de drie kerntests uit §204 | ok |
+| `cargo clippy --locked --offline --all-targets` | exit 0; dezelfde 2 waarschuwingen als op `30a7020` (`fee_payer.rs:286` en `:358`, `useless_conversion`), geen in `execute.rs`. De basis is gemeten op een `git archive`-kopie van `30a7020` buiten de repo, met een aparte target-map die daarna is verwijderd |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `Cargo.toml` / `Cargo.lock` | ongewijzigd |
+
+`rpc::tests::rpc_client_reaches_real_devnet` nam het pad zonder sleutel (geen netwerk). `npm run test:unit` en `tsc`
+zijn niet gedraaid: de TypeScript-kant verandert niet en hangt niet aan de fouttekst.
+
+### Andere RpcClient-methodes met `expect` of `unwrap` (gelezen, niet gerepareerd)
+
+De app roept aan: `get_account` (nu vervangen), `get_balance`, `get_latest_blockhash`, `send_and_confirm_transaction`
+(`execute.rs`), `request_airdrop` (`fee_payer.rs`) en, alleen in een test, `get_slot`. Gelezen in de bron van 3.1.14
+(`src/nonblocking/rpc_client.rs`, met de functies die ze aanroepen):
+
+- `get_signature_status_with_commitment` (r.1702-1717, aangeroepen door `send_and_confirm_transaction`) doet
+  `result.value[0]`. Een antwoord op `getSignatureStatuses` met een lege lijst laat dat in paniek raken (index buiten
+  bereik). Dat is in 2.3.13 tekstueel gelijk (`diff` van de functie); het is dus geen gedragsverandering van de 3.x-
+  overstap, maar wel dezelfde soort beschikbaarheidsfout bij een vijandige RPC. Open punt.
+- `get_balance`, `get_latest_blockhash` (de blockhash-parse geeft een `ParseError`), `send_transaction_with_config`
+  (een andere handtekening terug geeft een fout), `is_blockhash_valid`, `request_airdrop` en `get_slot`: geen `expect` of
+  `unwrap` op antwoorddata; `send` zet een deserialisatiefout om in een fout.
+- `http_sender.rs`: `unwrap` op de eigen header (r.96) en op `serde_json::to_string` van een al geparste JSON-waarde
+  (r.222); niet op ruwe antwoorddata.
+- De synchrone `RpcClient::invoke` (`src/rpc_client.rs:3809-3814`) gebruikt `tokio::task::block_in_place`, dat in
+  paniek raakt als het vanuit een `current_thread`-runtime wordt aangeroepen. Dat hangt af van de aanroeper, niet van het
+  antwoord, en was in 2.3.13 ook zo. Niet onderzocht hoe Tauri synchrone commando's uitvoert.
+
+### Wat niet is getest
+
+- De echte app tegen een echte RPC-server (geen sleutel, geen netwerk). `prepare_execute_challenge` zelf is niet met de
+  nepclient getest, omdat het `rpc_client()` aanroept; de tests gaan via `lees_account`.
+- Een geldig antwoord in `base64+zstd` als permanente test: de tests in de repo gebruiken alleen `base64`. De
+  zstd-decode is dezelfde bibliotheekcode (`UiAccount::decode`) als vóór de fix. Gemeten in de beoordeling (tijdelijke
+  kopieën onder `/tmp`, niet in de repo): een echt zstd-gecomprimeerd account (6000 bytes, gecomprimeerd tot 278 bytes,
+  met checksum, als base64 in het antwoord) komt door `lees_account` met `Ok` en dezelfde data, owner en lamports. Een
+  kapotte zstd (checksumfout) geeft een `RpcError` met `niet te decoderen` en geen paniek. De zstd-feature van
+  `solana-account-decoder-client-types` staat aan (`cargo tree -e features`). Niet getest: een permanente zstd-test en
+  een zstd-antwoord van een echte server.
+- Of Tauri een paniek in een commando opvangt. De paniek uit §204 is weg; de paniek in
+  `get_signature_status_with_commitment` (zie boven) bestaat nog.
+
+**Stand.** Niet gecommit. Wijzigingen in de werkboom: `desktop/src-tauri/src/execute.rs` en deze sectie. Na een
+onafhankelijke beoordeling commit Michel zelf.

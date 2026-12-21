@@ -16,7 +16,10 @@ use crate::rpc::{rpc_client, rpc_error_text};
 use crate::secp256r1::{build_secp256r1_instruction, der_signature_to_raw_low_s};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use solana_rpc_client::api::config::{RpcAccountInfoConfig, UiAccountEncoding};
+use solana_rpc_client::rpc_client::RpcClient;
 use solana_sdk::{
+    account::Account,
     hash::Hash,
     instruction::{AccountMeta, Instruction},
     message::Message,
@@ -97,6 +100,27 @@ fn build_execute_payload(action_nonce: u64, recipient: &Pubkey, amount_lamports:
     payload
 }
 
+// §205: zelfde verzoek als RpcClient::get_account in solana-rpc-client 3.1.14
+// (get_account_with_commitment: base64+zstd, commitment van de client), maar
+// decode() gebeurt hier: daar staat een expect, die bij een kapot of vijandig
+// antwoord in paniek raakt. Teksten zoals in 2.3.13 (AccountNotFound).
+fn lees_account(rpc: &RpcClient, pubkey: &Pubkey) -> Result<Account, ExecuteError> {
+    let config = RpcAccountInfoConfig {
+        encoding: Some(UiAccountEncoding::Base64Zstd),
+        commitment: Some(rpc.commitment()),
+        data_slice: None,
+        min_context_slot: None,
+    };
+    let ui_account = rpc
+        .get_ui_account_with_config(pubkey, config)
+        .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?
+        .value
+        .ok_or_else(|| ExecuteError::RpcError(format!("AccountNotFound: pubkey={pubkey}")))?;
+    ui_account
+        .decode()
+        .ok_or_else(|| ExecuteError::RpcError(format!("AccountNotFound: pubkey={pubkey}: account niet te decoderen")))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareExecuteChallengeResult {
@@ -114,9 +138,7 @@ pub fn prepare_execute_challenge(
     let recipient_pubkey = parse_pubkey("recipient", &recipient)?;
 
     let rpc = rpc_client().map_err(ExecuteError::RpcError)?;
-    let account = rpc
-        .get_account(&wallet_pubkey)
-        .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
+    let account = lees_account(&rpc, &wallet_pubkey)?;
     let action_nonce = read_action_nonce(&account.data).map_err(ExecuteError::Internal)?;
 
     let payload = build_execute_payload(action_nonce, &recipient_pubkey, amount_lamports);
@@ -261,4 +283,154 @@ pub fn execute_action(
     Ok(ExecuteActionResult {
         signature: signature.to_string(),
     })
+}
+
+// §205: lees_account met de ingebouwde nepclient van solana-rpc-client (geen
+// netwerk). Vaste nepsleutels en nepdata.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use solana_rpc_client::api::{client_error::Result as ClientResult, request::RpcRequest};
+    use solana_rpc_client::rpc_client::{Mocks, RpcClientConfig};
+    use solana_rpc_client::rpc_sender::{RpcSender, RpcTransportStats};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    const NEP_WALLET: Pubkey = Pubkey::new_from_array([0x11; 32]);
+    const NEP_OWNER: Pubkey = Pubkey::new_from_array([0x22; 32]);
+    const NEP_DATA: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    const NEP_LAMPORTS: u64 = 1_234_567;
+
+    fn antwoord(value: Value) -> Value {
+        json!({ "context": { "slot": 1 }, "value": value })
+    }
+
+    fn geldig_account(data: Value, owner: &str) -> Value {
+        json!({
+            "lamports": NEP_LAMPORTS,
+            "data": data,
+            "owner": owner,
+            "executable": false,
+            "rentEpoch": 0,
+            "space": NEP_DATA.len(),
+        })
+    }
+
+    fn nepclient(get_account_info: Value) -> RpcClient {
+        let mut mocks = Mocks::new();
+        mocks.insert(RpcRequest::GetAccountInfo, get_account_info);
+        RpcClient::new_mock_with_mocks("succeeds".to_string(), mocks)
+    }
+
+    fn rpc_fouttekst(resultaat: Result<Account, ExecuteError>) -> String {
+        match resultaat {
+            Err(ExecuteError::RpcError(tekst)) => tekst,
+            Err(andere) => panic!("verwacht RpcError, kreeg {andere:?}"),
+            Ok(account) => panic!("verwacht een fout, kreeg een account met {} lamports", account.lamports),
+        }
+    }
+
+    // (a) Ongeldige base64 in het data-veld, rest geldig.
+    #[test]
+    fn lees_account_ongeldige_base64_geeft_rpc_error() {
+        let rpc = nepclient(antwoord(geldig_account(
+            json!(["!!! geen base64 !!!", "base64"]),
+            &NEP_OWNER.to_string(),
+        )));
+        let tekst = rpc_fouttekst(lees_account(&rpc, &NEP_WALLET));
+        assert!(tekst.starts_with(&format!("AccountNotFound: pubkey={NEP_WALLET}")), "{tekst}");
+    }
+
+    // (a2) Geldige data, maar een owner die geen pubkey is.
+    #[test]
+    fn lees_account_ongeldige_owner_geeft_rpc_error() {
+        let rpc = nepclient(antwoord(geldig_account(
+            json!([base64::engine::general_purpose::STANDARD.encode(NEP_DATA), "base64"]),
+            "geen-geldige-owner",
+        )));
+        let tekst = rpc_fouttekst(lees_account(&rpc, &NEP_WALLET));
+        assert!(tekst.starts_with(&format!("AccountNotFound: pubkey={NEP_WALLET}")), "{tekst}");
+    }
+
+    // (a3) Een ander dataformaat dan binair (jsonParsed).
+    #[test]
+    fn lees_account_json_dataformaat_geeft_rpc_error() {
+        let rpc = nepclient(antwoord(geldig_account(
+            json!({ "program": "nep", "parsed": { "x": 1 }, "space": 6 }),
+            &NEP_OWNER.to_string(),
+        )));
+        let tekst = rpc_fouttekst(lees_account(&rpc, &NEP_WALLET));
+        assert!(tekst.starts_with(&format!("AccountNotFound: pubkey={NEP_WALLET}")), "{tekst}");
+    }
+
+    // (b) value null: het account bestaat niet. Zelfde tekst als in 2.3.13
+    // (get_account: "AccountNotFound: pubkey=...").
+    #[test]
+    fn lees_account_value_null_geeft_account_not_found() {
+        let rpc = nepclient(antwoord(Value::Null));
+        let tekst = rpc_fouttekst(lees_account(&rpc, &NEP_WALLET));
+        assert_eq!(tekst, format!("AccountNotFound: pubkey={NEP_WALLET}"));
+    }
+
+    // (c) Geldig account: data, lamports en owner komen ongewijzigd terug.
+    #[test]
+    fn lees_account_geldig_account_geeft_data_lamports_owner() {
+        use base64::engine::general_purpose::STANDARD;
+        let rpc = nepclient(antwoord(geldig_account(
+            json!([STANDARD.encode(NEP_DATA), "base64"]),
+            &NEP_OWNER.to_string(),
+        )));
+        let account = lees_account(&rpc, &NEP_WALLET).unwrap_or_else(|e| panic!("verwacht Ok, kreeg {e:?}"));
+        assert_eq!(account.data, NEP_DATA.to_vec());
+        assert_eq!(account.lamports, NEP_LAMPORTS);
+        assert_eq!(account.owner, NEP_OWNER);
+        assert!(!account.executable);
+    }
+
+    // (d) lees_account vraagt precies hetzelfde verzoek (methode en parameters,
+    // dus ook encoding en commitment) als get_account_with_commitment met de
+    // commitment van de client. Een eigen nep-RpcSender legt de verzoeken vast.
+    #[derive(Clone, Default)]
+    struct Opnemer(Arc<Mutex<Vec<(String, Value)>>>);
+
+    impl RpcSender for Opnemer {
+        fn send<'a, 'b>(
+            &'a self,
+            request: RpcRequest,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = ClientResult<Value>> + Send + 'b>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.0.lock().unwrap().push((request.to_string(), params));
+            Box::pin(async { Ok(antwoord(Value::Null)) })
+        }
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+        fn url(&self) -> String {
+            "opnemer".to_string()
+        }
+    }
+
+    #[test]
+    fn lees_account_vraagt_zelfde_verzoek_als_get_account_with_commitment() {
+        let referentie = Opnemer::default();
+        let rpc = RpcClient::new_sender(referentie.clone(), RpcClientConfig::default());
+        let _ = rpc.get_account_with_commitment(&NEP_WALLET, rpc.commitment());
+
+        let nieuw = Opnemer::default();
+        let rpc = RpcClient::new_sender(nieuw.clone(), RpcClientConfig::default());
+        let _ = lees_account(&rpc, &NEP_WALLET);
+
+        let referentie = referentie.0.lock().unwrap().clone();
+        let nieuw = nieuw.0.lock().unwrap().clone();
+        assert_eq!(referentie.len(), 1);
+        assert_eq!(nieuw, referentie);
+        assert_eq!(referentie[0].0, "getAccountInfo");
+        assert_eq!(referentie[0].1[1]["encoding"], "base64+zstd");
+    }
 }

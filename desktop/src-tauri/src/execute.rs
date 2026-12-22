@@ -11,7 +11,8 @@
 // transactie daadwerkelijk verstuurd wordt.
 
 use crate::challenge::{action_nonce_le_bytes, build_expected_challenge, read_action_nonce, SPANKWALLET_PROGRAM_ID};
-use crate::fee_payer::{fee_payer_pubkey, sign_with_fee_payer, FeePayerState};
+use crate::fee_payer::{fee_payer_pubkey, sign_with_fee_payer, FeePayerError, FeePayerState};
+use crate::openstaand::{gegevensmap, Grendel, Record};
 use crate::rpc::{rpc_client, rpc_error_text};
 use crate::secp256r1::{build_secp256r1_instruction, der_signature_to_raw_low_s};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -31,9 +32,10 @@ use solana_sdk::{
     sysvar,
     transaction::Transaction,
 };
+use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 const EXECUTE_DISCRIMINATOR: [u8; 8] = [0x82, 0xdd, 0xf2, 0x9a, 0x0d, 0xc1, 0xbd, 0x1d];
 
@@ -52,6 +54,10 @@ pub enum ExecuteError {
     // (mogelijk al uitgevoerd). De tekst bevat de volledige handtekening.
     TransactieMislukt(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
     BevestigingOnbekend(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
+    // §207: geweigerd door een openstaande transactie of een lopende
+    // uitvoering, en niet verstuurd omdat het record niet te schrijven was.
+    Geblokkeerd(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
+    OpslagFout(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
 }
 
 impl std::fmt::Debug for ExecuteError {
@@ -65,6 +71,8 @@ impl std::fmt::Debug for ExecuteError {
             ExecuteError::Internal(text) => crate::rpc::debug_redacted(f, "Internal", text),
             ExecuteError::TransactieMislukt(text) => crate::rpc::debug_redacted(f, "TransactieMislukt", text),
             ExecuteError::BevestigingOnbekend(text) => crate::rpc::debug_redacted(f, "BevestigingOnbekend", text),
+            ExecuteError::Geblokkeerd(text) => crate::rpc::debug_redacted(f, "Geblokkeerd", text),
+            ExecuteError::OpslagFout(text) => crate::rpc::debug_redacted(f, "OpslagFout", text),
         }
     }
 }
@@ -115,19 +123,28 @@ fn build_execute_payload(action_nonce: u64, recipient: &Pubkey, amount_lamports:
 // decode() gebeurt hier: daar staat een expect, die bij een kapot of vijandig
 // antwoord in paniek raakt. Teksten zoals in 2.3.13 (AccountNotFound).
 fn lees_account(rpc: &RpcClient, pubkey: &Pubkey) -> Result<Account, ExecuteError> {
+    lees_account_vanaf(rpc, pubkey, None).map(|(account, _)| account)
+}
+
+// §207: geeft ook het slot van het antwoord. Met `vanaf` weigert een node die
+// nog niet zo ver is; de aanroeper controleert het slot ook zelf.
+pub(crate) fn lees_account_vanaf(rpc: &RpcClient, pubkey: &Pubkey, vanaf: Option<u64>) -> Result<(Account, u64), ExecuteError> {
     let config = RpcAccountInfoConfig {
         encoding: Some(UiAccountEncoding::Base64Zstd),
         commitment: Some(rpc.commitment()),
         data_slice: None,
-        min_context_slot: None,
+        min_context_slot: vanaf,
     };
-    let ui_account = rpc
+    let antwoord = rpc
         .get_ui_account_with_config(pubkey, config)
-        .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?
+        .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
+    let slot = antwoord.context.slot;
+    let ui_account = antwoord
         .value
         .ok_or_else(|| ExecuteError::RpcError(format!("AccountNotFound: pubkey={pubkey}")))?;
     ui_account
         .decode()
+        .map(|account| (account, slot))
         .ok_or_else(|| ExecuteError::RpcError(format!("AccountNotFound: pubkey={pubkey}: account niet te decoderen")))
 }
 
@@ -185,9 +202,36 @@ pub struct ExecuteActionResult {
 
 #[tauri::command]
 pub fn execute_action(
+    app: AppHandle,
     input: ExecuteActionInput,
     fee_payer_state: State<'_, FeePayerState>,
 ) -> Result<ExecuteActionResult, ExecuteError> {
+    let betaler = Betaler {
+        adres: &|| fee_payer_pubkey(&fee_payer_state),
+        onderteken: &|bericht| sign_with_fee_payer(&fee_payer_state, bericht),
+    };
+    voer_uit(&gegevensmap(&app)?, input, rpc_client, betaler, STANDAARD_BEVESTIGTIJDEN)
+}
+
+// De fee-payer, los van Tauri en Stronghold, zodat voer_uit te testen is.
+pub(crate) struct Betaler<'a> {
+    pub adres: &'a dyn Fn() -> Result<String, FeePayerError>,
+    pub onderteken: &'a dyn Fn(Vec<u8>) -> Result<[u8; 64], FeePayerError>,
+}
+
+pub(crate) fn voer_uit(
+    map: &Path,
+    input: ExecuteActionInput,
+    maak_rpc: impl FnOnce() -> Result<RpcClient, String>,
+    betaler: Betaler<'_>,
+    tijden: Bevestigtijden,
+) -> Result<ExecuteActionResult, ExecuteError> {
+    // §207: eerst de grendel, dan pas kijken of er een record is, en de grendel
+    // vasthouden tot de uitkomst verwerkt is. Zo kunnen twee aanroepen (of twee
+    // processen) niet allebei "geen record" zien en versturen.
+    let grendel = Grendel::neem(map)?;
+    grendel.weiger_bij_record()?;
+
     let wallet_pubkey = parse_pubkey("wallet_pda", &input.wallet_pda)?;
     let recipient_pubkey = parse_pubkey("recipient", &input.recipient)?;
     let vault_pubkey = derive_vault_pda(&wallet_pubkey);
@@ -257,10 +301,10 @@ pub fn execute_action(
         data: execute_data,
     };
 
-    let fee_payer_pubkey_str = fee_payer_pubkey(&fee_payer_state)?;
+    let fee_payer_pubkey_str = (betaler.adres)()?;
     let fee_payer_pubkey_parsed = parse_pubkey("fee_payer", &fee_payer_pubkey_str)?;
 
-    let rpc = rpc_client().map_err(ExecuteError::RpcError)?;
+    let rpc = maak_rpc().map_err(ExecuteError::RpcError)?;
     let fee_payer_balance = rpc
         .get_balance(&fee_payer_pubkey_parsed)
         .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
@@ -271,8 +315,10 @@ pub fn execute_action(
         return Err(ExecuteError::InsufficientFeePayerBalance);
     }
 
-    let recent_blockhash: Hash = rpc
-        .get_latest_blockhash()
+    // §207: hash en lastValidBlockHeight uit één antwoord, dus van dezelfde
+    // bank: de hoogte hoort bij precies deze hash, ook als de node achterloopt.
+    let (recent_blockhash, last_valid_block_height): (Hash, u64) = rpc
+        .get_latest_blockhash_with_commitment(rpc.commitment())
         .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
 
     let message = Message::new_with_blockhash(
@@ -281,12 +327,21 @@ pub fn execute_action(
         &recent_blockhash,
     );
     let message_bytes = message.serialize();
-    let fee_payer_signature_bytes = sign_with_fee_payer(&fee_payer_state, message_bytes)?;
+    let fee_payer_signature_bytes = (betaler.onderteken)(message_bytes)?;
 
     let mut transaction = Transaction::new_unsigned(message);
     transaction.signatures = vec![Signature::from(fee_payer_signature_bytes)];
 
-    let signature = verstuur_en_bevestig(&rpc, &transaction, STANDAARD_BEVESTIGTIJDEN)?;
+    let record = Record::nieuw(&eigen_handtekening(&transaction)?, last_valid_block_height, input.action_nonce, &wallet_pubkey);
+    grendel.schrijf(&record)?;
+    let uitkomst = verstuur_en_bevestig(&rpc, &transaction, tijden);
+    if staat_vast(&uitkomst) {
+        // Lukt het wissen niet, dan blijft Execute uit; de interface vraagt na
+        // elke uitvoering de stand opnieuw op en toont dat. De uitkomst zelf
+        // blijft de uitkomst: een geslaagde betaling mag geen fout lijken.
+        let _ = grendel.wis();
+    }
+    let signature = uitkomst?;
 
     Ok(ExecuteActionResult {
         signature: signature.to_string(),
@@ -321,6 +376,12 @@ pub(crate) const STANDAARD_BEVESTIGTIJDEN: Bevestigtijden = Bevestigtijden {
     interval: Duration::from_millis(500),
     tijdsgrens: Duration::from_secs(60),
 };
+
+// §207: alleen bij een vaststaande uitkomst verdwijnt het record: a, b en c.
+// RpcError geeft verstuur_en_bevestig uitsluitend bij een weigering (c).
+fn staat_vast(uitkomst: &Result<Signature, ExecuteError>) -> bool {
+    matches!(uitkomst, Ok(_) | Err(ExecuteError::TransactieMislukt(_) | ExecuteError::RpcError(_)))
+}
 
 enum Verzendfout {
     // c: de server heeft de transactie niet doorgestuurd.
@@ -374,10 +435,12 @@ fn beoordeel_verzendfout(fout: &ClientError) -> Verzendfout {
     }
 }
 
-enum Statusronde {
+pub(crate) enum Statusronde {
     // Status op de vereiste commitment: Ok (a) of de transactiefout (b).
     Klaar(Result<(), String>),
-    // Nog geen status, of alleen onder de vereiste commitment.
+    // De node kent geen status; `slot` is het slot van het antwoord.
+    GeenStatus { slot: u64 },
+    // Er is een status, maar onder de vereiste commitment.
     NogNiet(String),
     // Deze opvraag gaf geen bruikbaar antwoord.
     Fout(String),
@@ -387,17 +450,23 @@ enum Statusronde {
 // niet genoemd: ze zijn alleen bereikbaar via crates die geen directe
 // afhankelijkheid zijn. De commitment komt steeds van de client zelf
 // (rpc.commitment(); standaard finalized).
-fn vraag_status(rpc: &RpcClient, handtekening: &Signature) -> Statusronde {
+pub(crate) fn vraag_status(rpc: &RpcClient, handtekening: &Signature, met_geschiedenis: bool) -> Statusronde {
     let commitment = rpc.commitment();
-    let lijst = match rpc.get_signature_statuses(std::slice::from_ref(handtekening)) {
-        Ok(antwoord) => antwoord.value,
+    let handtekeningen = std::slice::from_ref(handtekening);
+    let antwoord = if met_geschiedenis {
+        rpc.get_signature_statuses_with_history(handtekeningen)
+    } else {
+        rpc.get_signature_statuses(handtekeningen)
+    };
+    let (slot, lijst) = match antwoord {
+        Ok(antwoord) => (antwoord.context.slot, antwoord.value),
         Err(e) => return Statusronde::Fout(format!("statusopvraag mislukt: {}", rpc_error_text(&e))),
     };
     if lijst.len() != 1 {
         return Statusronde::Fout(format!("statuslijst met {} elementen, verwacht 1", lijst.len()));
     }
     let Some(Some(status)) = lijst.into_iter().next() else {
-        return Statusronde::NogNiet("nog geen status".to_string());
+        return Statusronde::GeenStatus { slot };
     };
     if status.err.is_some() != status.status.is_err() {
         return Statusronde::Fout("status en err in het antwoord spreken elkaar tegen".to_string());
@@ -430,13 +499,20 @@ fn bevestiging_onbekend(handtekening: &Signature, reden: &str) -> ExecuteError {
     // handtekening heeft geen streepje of `%`, dus geen sleutelvorm.
     ExecuteError::BevestigingOnbekend(format!(
         "Bevestiging onbekend: de transactie is mogelijk al uitgevoerd. \
-         Kopieer eerst deze handtekening (na herstarten van de app is die weg) \
-         en controleer hem voordat je opnieuw goedkeurt:\n{handtekening}\n(reden: {reden})"
+         De app bewaart deze handtekening, ook na herstarten, en Execute blijft \
+         uit tot de uitkomst vaststaat. Controleer de status:\n{handtekening}\n(reden: {reden})"
     ))
 }
 
 fn transactie_mislukt(handtekening: &Signature, niveau: &str, fout: &str) -> ExecuteError {
     ExecuteError::TransactieMislukt(format!("Transactie mislukt (status {niveau}): {fout}. Handtekening:\n{handtekening}"))
+}
+
+fn eigen_handtekening(transactie: &Transaction) -> Result<Signature, ExecuteError> {
+    match transactie.signatures.first() {
+        Some(h) if *h != Signature::default() => Ok(*h),
+        _ => Err(ExecuteError::Internal("transactie is niet ondertekend".to_string())),
+    }
 }
 
 pub(crate) fn verstuur_en_bevestig(
@@ -446,10 +522,7 @@ pub(crate) fn verstuur_en_bevestig(
 ) -> Result<Signature, ExecuteError> {
     // De handtekening is vóór het versturen bekend; die wordt gevolgd, niet
     // wat de server teruggeeft.
-    let handtekening = match transactie.signatures.first() {
-        Some(h) if *h != Signature::default() => *h,
-        _ => return Err(ExecuteError::Internal("transactie is niet ondertekend".to_string())),
-    };
+    let handtekening = eigen_handtekening(transactie)?;
     let niveau = format!("{:?}", rpc.commitment().commitment);
     let start = Instant::now();
 
@@ -470,9 +543,10 @@ pub(crate) fn verstuur_en_bevestig(
     };
 
     loop {
-        let reden = match vraag_status(rpc, &handtekening) {
+        let reden = match vraag_status(rpc, &handtekening, false) {
             Statusronde::Klaar(Ok(())) => return Ok(handtekening),
             Statusronde::Klaar(Err(fout)) => return Err(transactie_mislukt(&handtekening, &niveau, &fout)),
+            Statusronde::GeenStatus { .. } => "nog geen status".to_string(),
             Statusronde::NogNiet(tekst) | Statusronde::Fout(tekst) => tekst,
         };
         let verstreken = start.elapsed();
@@ -734,7 +808,7 @@ mod tests {
         draai_met(nep_transactie(EIGEN), script)
     }
 
-    fn eigen_handtekening() -> String {
+    fn eigen_tekst() -> String {
         Signature::from(EIGEN).to_string()
     }
 
@@ -776,7 +850,7 @@ mod tests {
     }
 
     fn verstuurd_ok(methode: &str) -> Option<ClientResult<Value>> {
-        (methode == "sendTransaction").then(|| Ok(json!(eigen_handtekening())))
+        (methode == "sendTransaction").then(|| Ok(json!(eigen_tekst())))
     }
 
     fn onverwacht(methode: &str) -> ClientResult<Value> {
@@ -785,7 +859,7 @@ mod tests {
 
     // a. Bevestigd op finalized (de commitment van de client), zonder fout.
     #[test]
-    fn bevestig_a_finalized_zonder_fout_geeft_eigen_handtekening() {
+    fn bevestig_a_finalized_zonder_fout_geeft_eigen_tekst() {
         let u = draai(|m, _| {
             verstuurd_ok(m)
                 
@@ -794,16 +868,16 @@ mod tests {
                     _ => onverwacht(m),
                 })
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         // Dezelfde vaste nephandtekening als in tests/unit/executeFout.ts.
         assert_eq!(
-            eigen_handtekening(),
+            eigen_tekst(),
             "2hxGyn4y9Mjkii76BqmxVoNYbTs3tw97bmtZRXnDoZPAw7VZTWhhk1aV11DtFgYGVibPaty4PQLHVLaKrT24NxGU"
         );
         assert_eq!(u.aantal("sendTransaction"), 1);
         // Gevraagd wordt naar de eigen handtekening.
         assert_eq!(u.verzoeken[1].0, "getSignatureStatuses");
-        assert_eq!(u.verzoeken[1].1, json!([[eigen_handtekening()]]));
+        assert_eq!(u.verzoeken[1].1, json!([[eigen_tekst()]]));
         // De preflight gebruikt de commitment van de client.
         assert_eq!(u.verzoeken[0].1[1]["preflightCommitment"], "finalized");
     }
@@ -819,7 +893,7 @@ mod tests {
         });
         match &u.resultaat {
             Err(ExecuteError::TransactieMislukt(tekst)) => {
-                assert!(tekst.contains(&eigen_handtekening()), "{tekst}");
+                assert!(tekst.contains(&eigen_tekst()), "{tekst}");
                 assert!(tekst.contains("custom program error: 0x1771"), "{tekst}");
             }
             andere => panic!("verwacht TransactieMislukt, kreeg {andere:?}"),
@@ -887,9 +961,9 @@ mod tests {
                     _ => onverwacht(m),
                 });
                 if landt {
-                    assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+                    assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
                 } else {
-                    assert!(u.onbekend().contains(&eigen_handtekening()));
+                    assert!(u.onbekend().contains(&eigen_tekst()));
                 }
                 assert_eq!(u.aantal("sendTransaction"), 1);
             }
@@ -904,7 +978,7 @@ mod tests {
             "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
             _ => onverwacht(m),
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         assert_eq!(u.aantal("sendTransaction"), 1);
     }
 
@@ -917,7 +991,7 @@ mod tests {
             _ => onverwacht(m),
         });
         assert!(u.onbekend().contains("bij versturen: de server meldde AlreadyProcessed"), "{}", u.onbekend());
-        assert!(u.onbekend().contains(&eigen_handtekening()));
+        assert!(u.onbekend().contains(&eigen_tekst()));
     }
 
     // Preflightfout zonder leesbare data, of een code die niet vóór doorsturen
@@ -931,7 +1005,7 @@ mod tests {
                 "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
                 _ => onverwacht(m),
             });
-            assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()), "code {code}");
+            assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()), "code {code}");
         }
     }
 
@@ -944,7 +1018,7 @@ mod tests {
             "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
             _ => onverwacht(m),
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         assert_eq!(u.aantal("sendTransaction"), 1);
         assert_eq!(u.aantal("getSignatureStatuses"), 4);
     }
@@ -958,7 +1032,7 @@ mod tests {
             _ => onverwacht(m),
         });
         let tekst = u.onbekend();
-        assert!(tekst.contains(&eigen_handtekening()), "{tekst}");
+        assert!(tekst.contains(&eigen_tekst()), "{tekst}");
         assert!(tekst.contains("geen bevestiging op Finalized binnen 200ms"), "{tekst}");
         assert_eq!(u.aantal("sendTransaction"), 1);
         assert!(u.duur >= TESTTIJDEN.tijdsgrens);
@@ -1029,7 +1103,7 @@ mod tests {
             })
         });
         match &u.resultaat {
-            Err(ExecuteError::TransactieMislukt(tekst)) => assert!(tekst.contains(&eigen_handtekening()), "{tekst}"),
+            Err(ExecuteError::TransactieMislukt(tekst)) => assert!(tekst.contains(&eigen_tekst()), "{tekst}"),
             andere => panic!("verwacht TransactieMislukt, kreeg {andere:?}"),
         }
         assert_eq!(u.aantal("getSignatureStatuses"), 2);
@@ -1044,7 +1118,7 @@ mod tests {
                 _ => onverwacht(m),
             })
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         assert_eq!(u.aantal("getSignatureStatuses"), 2);
     }
 
@@ -1073,11 +1147,15 @@ mod tests {
     #[test]
     fn execute_action_verstuurt_alleen_via_verstuur_en_bevestig() {
         let bron = include_str!("execute.rs");
-        let begin = bron.find("\npub fn execute_action(").unwrap();
-        let functie = &bron[begin..begin + bron[begin..].find("\n}\n").unwrap()];
-        assert_eq!(functie.matches("verstuur_en_bevestig(&rpc, &transaction, STANDAARD_BEVESTIGTIJDEN)?").count(), 1);
+        let functie = |naam: &str| {
+            let begin = bron.find(naam).unwrap();
+            &bron[begin..begin + bron[begin..].find("\n}\n").unwrap()]
+        };
+        let (commando, uitvoering) = (functie("\npub fn execute_action("), functie("\npub(crate) fn voer_uit("));
+        assert_eq!(commando.matches("voer_uit(&gegevensmap(&app)?, input, rpc_client, betaler, STANDAARD_BEVESTIGTIJDEN)").count(), 1);
+        assert_eq!(uitvoering.matches("verstuur_en_bevestig(&rpc, &transaction, tijden)").count(), 1);
         for verboden in ["send_", "get_signature", "confirm_"] {
-            assert!(!functie.contains(verboden), "execute_action gebruikt {verboden}");
+            assert!(!commando.contains(verboden) && !uitvoering.contains(verboden), "execute_action gebruikt {verboden}");
         }
         let productie = bron.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(productie.matches("send_transaction(").count(), 1);
@@ -1093,7 +1171,7 @@ mod tests {
                 _ => onverwacht(m),
             })
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         assert_eq!(u.aantal("getSignatureStatuses"), 3);
     }
 
@@ -1141,7 +1219,7 @@ mod tests {
             })
         };
         let u = vraag(zonder("finalized"));
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         assert!(vraag(zonder("confirmed")).onbekend().contains("laatst gezien"));
         let mut tegenstrijdig = status("confirmed", None);
         tegenstrijdig["confirmationStatus"] = json!("finalized");
@@ -1165,16 +1243,16 @@ mod tests {
     // De server geeft een andere handtekening terug: die wordt genegeerd; de
     // eigen handtekening wordt gevolgd.
     #[test]
-    fn bevestig_serverhandtekening_anders_volgt_eigen_handtekening() {
+    fn bevestig_serverhandtekening_anders_volgt_eigen_tekst() {
         let andere = Signature::from([0x66; 64]).to_string();
         let u = draai(move |m, _| match m {
             "sendTransaction" => Ok(json!(andere)),
             "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
             _ => onverwacht(m),
         });
-        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_tekst()));
         let (_, params) = u.verzoeken.iter().find(|(m, _)| m == "getSignatureStatuses").unwrap();
-        assert_eq!(params, &json!([[eigen_handtekening()]]));
+        assert_eq!(params, &json!([[eigen_tekst()]]));
         assert_eq!(u.aantal("sendTransaction"), 1);
     }
 
@@ -1214,9 +1292,8 @@ mod tests {
             let melding = json["message"].as_str().unwrap();
             assert!(melding.lines().any(|regel| regel == handtekening), "{melding}");
             assert!(melding.contains("mogelijk al uitgevoerd"), "{melding}");
-            assert!(melding.contains("Kopieer eerst deze handtekening"), "{melding}");
-            assert!(melding.contains("na herstarten van de app is die weg"), "{melding}");
-            assert!(melding.contains("voordat je opnieuw goedkeurt"), "{melding}");
+            assert!(melding.contains("bewaart deze handtekening, ook na herstarten"), "{melding}");
+            assert!(melding.contains("Execute blijft uit tot de uitkomst vaststaat"), "{melding}");
             assert!(melding.contains("bij versturen: geen duidelijk antwoord"), "{melding}");
             assert!(melding.contains("helius-rpc.com/?[verborgen]"), "{melding}");
             assert!(!melding.contains(&"ab".repeat(4)), "sleutel in de melding: {melding}");
@@ -1232,11 +1309,10 @@ mod tests {
     // Hieronder: verstuur_en_bevestig met het echte transport (rpc_sender.rs)
     // tegen een server op 127.0.0.1.
     use crate::rpc_sender::{client_voor_url, loopback};
-    use std::io::Write;
 
     fn draai_http(verstuur: String, status: String) -> (Result<Signature, ExecuteError>, Vec<String>) {
         let server = loopback::start(move |m, _, s| {
-            let _ = s.write_all(if m == "sendTransaction" { verstuur.as_bytes() } else { status.as_bytes() });
+            s.antwoord(if m == "sendTransaction" { &verstuur } else { &status });
         });
         let rpc = client_voor_url(server.url.clone()).unwrap();
         // Zoals draai_tijden: een paniek of een lus zonder einde wordt een fout.
@@ -1251,11 +1327,11 @@ mod tests {
     }
 
     fn http_result(result: Value) -> String {
-        loopback::ok(&json!({ "jsonrpc": "2.0", "id": 0, "result": result }).to_string())
+        loopback::ok(&json!({ "jsonrpc": "2.0", "id": loopback::ID, "result": result }).to_string())
     }
 
     fn http_fout(fout: Value) -> String {
-        loopback::ok(&json!({ "jsonrpc": "2.0", "id": 0, "error": fout }).to_string())
+        loopback::ok(&json!({ "jsonrpc": "2.0", "id": loopback::ID, "error": fout }).to_string())
     }
 
     fn keer_verstuurd(verzoeken: &[String]) -> usize {
@@ -1267,7 +1343,7 @@ mod tests {
         let mut mis = Vec::new();
         for (naam, vreemd) in loopback::vreemde_antwoorden() {
             let (r, v) = draai_http(vreemd, http_result(antwoord(json!([status("finalized", None)]))));
-            if r.as_ref().map(|s| s.to_string()).ok() != Some(eigen_handtekening()) || v != ["sendTransaction", "getSignatureStatuses"] {
+            if r.as_ref().map(|s| s.to_string()).ok() != Some(eigen_tekst()) || v != ["sendTransaction", "getSignatureStatuses"] {
                 mis.push(format!("{naam}: {r:?} {v:?}"));
             }
         }
@@ -1278,7 +1354,7 @@ mod tests {
     fn http_vreemd_antwoord_bij_status_is_onbekend() {
         let mut mis = Vec::new();
         for (naam, vreemd) in loopback::vreemde_antwoorden() {
-            let (r, v) = draai_http(http_result(json!(eigen_handtekening())), vreemd);
+            let (r, v) = draai_http(http_result(json!(eigen_tekst())), vreemd);
             if !matches!(r, Err(ExecuteError::BevestigingOnbekend(_))) || keer_verstuurd(&v) != 1 {
                 mis.push(format!("{naam}: {r:?} {v:?}"));
             }

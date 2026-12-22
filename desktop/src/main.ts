@@ -4,7 +4,15 @@ import { showExecutePreview } from "./executePreview";
 import { runExecuteAction } from "./executeAction";
 import { showFeePayerSetupCard } from "./feePayerSetupCard";
 import { showFeePayerUnlockCard } from "./feePayerUnlockCard";
-import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST, executeFoutWeergave } from "./executeFout";
+import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST, executeFoutRegels } from "./executeFout";
+import {
+  controleerStatus,
+  geefVrij,
+  haalOpenstaandOp,
+  NOG_NIET_OPGEVRAAGD,
+  toonOpenstaand,
+  type OpenstaandInfo,
+} from "./openstaandeTransactie";
 import { PublicKey } from "@solana/web3.js";
 
 const RP_ID = window.location.hostname || "localhost";
@@ -12,21 +20,47 @@ const RP_ORIGIN = window.location.origin;
 
 let lastCredentialId: Uint8Array | null = null;
 let lastPasskeyPublicKey: Uint8Array | null = null;
-// §206: na BevestigingOnbekend blijft Execute uit tot de app opnieuw start.
-let executeGeblokkeerd = false;
-// §206: er loopt nooit meer dan één uitvoering.
+// §207: de stand uit Rust. Alleen "geen" laat Execute toe; tot het eerste
+// antwoord binnen is, staat Execute uit.
+let openstaand: OpenstaandInfo = NOG_NIET_OPGEVRAAGD;
+// §206: er loopt nooit meer dan één uitvoering. §207: ook geen statuscontrole
+// of vrijgave tegelijk.
 let executeLoopt = false;
 
 // Waarom Execute nu niet mag, of null als het mag.
 function executeWeigering(): string | null {
-  if (executeGeblokkeerd) return EXECUTE_GEBLOKKEERD_TEKST;
   if (executeLoopt) return EXECUTE_LOOPT_TEKST;
+  if (openstaand.soort !== "geen") return EXECUTE_GEBLOKKEERD_TEKST;
   return null;
 }
 
 function werkExecuteKnopBij(): void {
   (document.getElementById("execute-btn") as HTMLButtonElement).disabled =
     !lastPasskeyPublicKey || executeWeigering() !== null;
+  for (const id of ["openstaand-status-btn", "openstaand-vrijgeven-btn"]) {
+    (document.getElementById(id) as HTMLButtonElement).disabled = executeLoopt;
+  }
+}
+
+// Haalt de stand bij Rust op en werkt paneel en knoppen bij. Gooit niet.
+async function ververs(): Promise<void> {
+  openstaand = await haalOpenstaandOp();
+  toonOpenstaand(openstaand);
+  werkExecuteKnopBij();
+}
+
+// Statuscontrole of vrijgave: één tegelijk, en niet tijdens een uitvoering.
+async function metOpenstaand(actie: () => Promise<string>): Promise<void> {
+  if (executeLoopt) return;
+  executeLoopt = true;
+  werkExecuteKnopBij();
+  try {
+    log(await actie());
+    await ververs();
+  } finally {
+    executeLoopt = false;
+    werkExecuteKnopBij();
+  }
 }
 
 const outputEl = () => document.getElementById("output")!;
@@ -149,11 +183,12 @@ async function runExecute(): Promise<void> {
     log("SUCCES - execute-transactie bevestigd op devnet. Signature:");
     log(signature);
   } catch (err: any) {
-    const weergave = executeFoutWeergave(err);
-    for (const regel of weergave.regels) log(regel);
-    if (weergave.executeBlokkeren) executeGeblokkeerd = true;
+    for (const regel of executeFoutRegels(err)) log(regel);
     console.error(err);
   } finally {
+    // Na elke uitkomst, ook na succes: Rust weet of er nog iets openstaat. Tot
+    // dat antwoord er is, blijft executeLoopt staan.
+    await ververs();
     executeLoopt = false;
     werkExecuteKnopBij();
   }
@@ -166,6 +201,14 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("execute-btn")!.addEventListener("click", () => {
     runExecute();
   });
+  document.getElementById("openstaand-status-btn")!.addEventListener("click", () => {
+    metOpenstaand(controleerStatus);
+  });
+  document.getElementById("openstaand-vrijgeven-btn")!.addEventListener("click", () => {
+    const invoer = document.getElementById("openstaand-invoer") as HTMLInputElement;
+    metOpenstaand(() => geefVrij(invoer.value.trim()));
+  });
+  ververs();
 
   bootstrapFeePayer().catch((err) => {
     log("FOUT bij fee-payer-bootstrap: " + String(err));

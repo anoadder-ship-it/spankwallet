@@ -9,7 +9,9 @@
 // Hier: één verzoek per aanroep, geen doorverwijzing, een tijdsgrens over het
 // hele verzoek (verbinden tot en met de laatste byte), een grens op het
 // uitgepakte antwoord, en elk antwoord dat geen JSON-object met `result` of
-// `error` is, is een fout. Een JSON-RPC-fout wordt, zoals in HttpSender,
+// `error` is, is een fout. §207: ook een antwoord met een ander id dan het
+// verzoek, en een `error` die geen object is (serde leest `[-32602, "x"]`
+// anders als code en bericht, en dat telt als weigering). Een JSON-RPC-fout wordt, zoals in HttpSender,
 // RpcResponseError met code, bericht en (bij -32002 en -32005) de data.
 use crate::rpc::redact_rpc_error_text;
 use reqwest::{header::CONTENT_TYPE, redirect, retry, Client};
@@ -93,7 +95,7 @@ impl EnkelSender {
             }
             lichaam.extend_from_slice(&stuk);
         }
-        lees_antwoord(&lichaam)
+        lees_antwoord(&lichaam, id)
     }
 }
 
@@ -124,10 +126,13 @@ fn ongeldig(reden: &str) -> ClientError {
     RpcError::RpcRequestError(format!("ongeldig RPC-antwoord: {reden}")).into()
 }
 
-fn lees_antwoord(lichaam: &[u8]) -> ClientResult<Value> {
+fn lees_antwoord(lichaam: &[u8], id: u64) -> ClientResult<Value> {
     let Value::Object(mut antwoord) = serde_json::from_slice(lichaam).map_err(|e| ongeldig(&format!("geen JSON: {e}")))? else {
         return Err(ongeldig("geen JSON-object"));
     };
+    if antwoord.get("id") != Some(&Value::from(id)) {
+        return Err(ongeldig("id hoort niet bij dit verzoek"));
+    }
     let fout = antwoord.remove("error").filter(|f| !f.is_null());
     match (fout, antwoord.remove("result")) {
         (None, Some(result)) => Ok(result),
@@ -139,7 +144,11 @@ fn lees_antwoord(lichaam: &[u8]) -> ClientResult<Value> {
 }
 
 fn jsonrpc_fout(fout: Value) -> ClientError {
-    let data = fout.get("data").cloned().unwrap_or(Value::Null);
+    if !fout.is_object() {
+        return ongeldig("error is geen object");
+    }
+    // Ook data alleen als object: serde leest een array anders als velden.
+    let data = fout.get("data").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null);
     let RpcErrorObject { code, message } = match serde_json::from_value(fout) {
         Ok(object) => object,
         Err(e) => return ongeldig(&format!("error-veld niet te lezen: {e}")),
@@ -170,13 +179,30 @@ pub(crate) mod loopback {
         verzoeken: Arc<Mutex<Vec<String>>>,
     }
 
+    // Staat in een antwoord op de plek van het id; Verbinding::antwoord vult het
+    // id van het verzoek in, even lang, zodat content-length klopt.
+    pub(crate) const ID: &str = "@ID@";
+
+    pub(crate) struct Verbinding {
+        pub stroom: TcpStream,
+        pub params: serde_json::Value,
+        id: serde_json::Value,
+    }
+
+    impl Verbinding {
+        pub fn antwoord(&mut self, tekst: &str) {
+            let id = format!("{:<6}", self.id.to_string());
+            let _ = self.stroom.write_all(tekst.replace(&format!("\"{ID}\""), &id).as_bytes());
+        }
+    }
+
     impl Server {
         pub fn verzoeken(&self) -> Vec<String> {
             self.verzoeken.lock().unwrap().clone()
         }
     }
 
-    fn lees_methode(s: &mut TcpStream) -> String {
+    fn lees_verzoek(s: &mut TcpStream) -> (String, serde_json::Value, serde_json::Value) {
         let mut gelezen = Vec::new();
         let mut buffer = [0u8; 4096];
         loop {
@@ -184,16 +210,16 @@ pub(crate) mod loopback {
             gelezen.extend_from_slice(&buffer[..n]);
             if let Some(kop) = gelezen.windows(4).position(|w| w == b"\r\n\r\n") {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&gelezen[kop + 4..]) {
-                    return json["method"].as_str().unwrap_or("?").to_string();
+                    return (json["method"].as_str().unwrap_or("?").to_string(), json["id"].clone(), json["params"].clone());
                 }
             }
             if n == 0 {
-                return "?".to_string();
+                return ("?".to_string(), serde_json::Value::Null, serde_json::Value::Null);
             }
         }
     }
 
-    pub(crate) fn start(handler: impl Fn(&str, usize, &mut TcpStream) + Send + Sync + 'static) -> Server {
+    pub(crate) fn start(handler: impl Fn(&str, usize, &mut Verbinding) + Send + Sync + 'static) -> Server {
         let luisteraar = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/?api-key=nepsleutel", luisteraar.local_addr().unwrap());
         let verzoeken = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -202,14 +228,14 @@ pub(crate) mod loopback {
             for verbinding in luisteraar.incoming() {
                 let (mut s, logboek, handler) = (verbinding.unwrap(), logboek.clone(), handler.clone());
                 std::thread::spawn(move || {
-                    let methode = lees_methode(&mut s);
+                    let (methode, id, params) = lees_verzoek(&mut s);
                     let n = {
                         let mut v = logboek.lock().unwrap();
                         let n = v.iter().filter(|m| **m == methode).count();
                         v.push(methode.clone());
                         n
                     };
-                    handler(&methode, n, &mut s);
+                    handler(&methode, n, &mut Verbinding { stroom: s, params, id });
                 });
             }
         });
@@ -229,9 +255,7 @@ pub(crate) mod loopback {
 
     // Server die op elk verzoek hetzelfde antwoordt.
     pub(crate) fn vast(antwoord: String) -> Server {
-        start(move |_, _, s| {
-            let _ = s.write_all(antwoord.as_bytes());
-        })
+        start(move |_, _, s| s.antwoord(&antwoord))
     }
 
     // Antwoorden die geen JSON-RPC-antwoord zijn: altijd een fout, nooit paniek.
@@ -243,18 +267,23 @@ pub(crate) mod loopback {
             ("true", ok("true")),
             ("null", ok("null")),
             ("leeg object", ok("{}")),
+            ("alleen id", ok(r#"{"id":"@ID@"}"#)),
             ("leeg lichaam", ok("")),
             ("geen JSON", ok("<html>")),
-            ("batch", ok(r#"[{"jsonrpc":"2.0","id":0,"result":1}]"#)),
-            ("error als tekst", ok(r#"{"error":"x"}"#)),
-            ("error zonder code", ok(r#"{"error":{"message":"x"}}"#)),
-            ("error null zonder result", ok(r#"{"error":null}"#)),
-            ("result en error", ok(r#"{"result":1,"error":{"code":-32602,"message":"x"}}"#)),
+            ("batch", ok(r#"[{"jsonrpc":"2.0","id":"@ID@","result":1}]"#)),
+            ("error als tekst", ok(r#"{"id":"@ID@","error":"x"}"#)),
+            ("error zonder code", ok(r#"{"id":"@ID@","error":{"message":"x"}}"#)),
+            ("error null zonder result", ok(r#"{"id":"@ID@","error":null}"#)),
+            ("result en error", ok(r#"{"id":"@ID@","result":1,"error":{"code":-32602,"message":"x"}}"#)),
+            ("error als array", ok(r#"{"id":"@ID@","error":[-32602,"x"]}"#)),
+            ("weigering zonder id", ok(r#"{"error":{"code":-32602,"message":"x"}}"#)),
+            ("weigering met id null", ok(r#"{"id":null,"error":{"code":-32602,"message":"x"}}"#)),
+            ("weigering met ander id", ok(r#"{"id":999999,"error":{"code":-32602,"message":"x"}}"#)),
             ("300", http("300 Multiple Choices", "", "")),
             ("302 zonder Location", http("302 Found", "", "")),
             ("304", http("304 Not Modified", "", "")),
             ("429", http("429 Too Many Requests", "retry-after: 0\r\n", "")),
-            ("500 met JSON-RPC-fout", http("500 Internal Server Error", "", r#"{"error":{"code":-32602,"message":"x"}}"#)),
+            ("500 met JSON-RPC-fout", http("500 Internal Server Error", "", r#"{"id":"@ID@","error":{"code":-32602,"message":"x"}}"#)),
             ("502", http("502 Bad Gateway", "", "")),
         ]
     }
@@ -284,7 +313,7 @@ mod tests {
 
     #[test]
     fn sender_goed_antwoord_geeft_result() {
-        let server = vast(ok(r#"{"jsonrpc":"2.0","id":0,"result":42,"error":null}"#));
+        let server = vast(ok(r#"{"jsonrpc":"2.0","id":"@ID@","result":42,"error":null}"#));
         assert_eq!(client(&server.url).get_slot().unwrap(), 42);
         assert_eq!(server.verzoeken(), ["getSlot"]);
     }
@@ -333,7 +362,7 @@ mod tests {
     #[test]
     fn sender_volgt_geen_doorverwijzing() {
         for status in ["301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect"] {
-            let doel = vast(ok(r#"{"result":42}"#));
+            let doel = vast(ok(r#"{"id":"@ID@","result":42}"#));
             let server = vast(http(status, &format!("location: {}\r\n", doel.url), ""));
             let tekst = slotfout(&client(&server.url));
             assert!(tekst.contains(&status[..3]), "{tekst}");
@@ -345,7 +374,7 @@ mod tests {
     fn sender_te_groot_antwoord_is_fout() {
         // Standaardgrens: precies 1 MiB mag, één byte meer niet.
         let vul = |n: usize| {
-            let leeg = r#"{"result":7}"#;
+            let leeg = r#"{"id":"@ID@","result":7}"#;
             ok(&format!("{leeg}{}", " ".repeat(n - leeg.len())))
         };
         assert_eq!(client(&vast(vul(1024 * 1024)).url).get_slot().unwrap(), 7);
@@ -353,8 +382,8 @@ mod tests {
         assert!(tekst.contains("te groot"), "{tekst}");
         // Lange stroom (64 MiB) zonder content-length: stopt op de grens.
         let server = start(|_, _, s| {
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
-            let _ = (0..1024).try_for_each(|_| s.write_all(&[b' '; 65536]));
+            let _ = s.stroom.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            let _ = (0..1024).try_for_each(|_| s.stroom.write_all(&[b' '; 65536]));
         });
         let begin = Instant::now();
         let tekst = slotfout(&client(&server.url));
@@ -365,12 +394,12 @@ mod tests {
     // De grens telt uitgepakte bytes: 20 kB JSON in een gzip van nog geen 100 bytes.
     #[test]
     fn sender_grens_geldt_voor_uitgepakt_antwoord() {
-        const GZ: &str = "H4sIAAAAAAACA+3IQQpAQBQA0Lv8tTRZznWwIKEZSsndOYbFe8t3x1y3tex95OjaFE1MQ+TURBnruRzfXgAAAAAAAAAAAAAAAAAAAAAAAAD8QjwvNV1k0kROAAA=";
+        const GZ: &str = "H4sIAAAAAAACA+3BsQ2AIAAEwF2+trBmGxItSKxEK8LurEFxdyPtSjmPvHf/ny8lFQAAAAAAAAAAAAAAAAAAAAAAAIAtZC7p+IK1NE4AAA==";
         let start_gz = || {
             start(|_, _, s| {
                 let gz = STANDARD.decode(GZ).unwrap();
                 let kop = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", gz.len());
-                let _ = s.write_all(&[kop.as_bytes(), &gz].concat());
+                let _ = s.stroom.write_all(&[kop.as_bytes(), &gz].concat());
             })
         };
         let vraag = |max: usize| {
@@ -388,8 +417,8 @@ mod tests {
         // het hele verzoek helpt.
         let stil = start(|_, _, _| std::thread::sleep(Duration::from_secs(20)));
         let druppel = start(|_, _, s| {
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
-            while s.write_all(b" ").is_ok() {
+            let _ = s.stroom.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            while s.stroom.write_all(b" ").is_ok() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
@@ -420,10 +449,10 @@ mod tests {
         let server = start(|_, n, s| {
             if n == 0 {
                 // Zonder "connection: close": de client mag hem openhouden.
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"result\":1}");
+                s.antwoord("HTTP/1.1 200 OK\r\ncontent-length: 24\r\n\r\n{\"id\":\"@ID@\",\"result\":1}");
                 // Een tweede verzoek op deze verbinding telt niet als nieuw.
                 let mut b = [0u8; 1];
-                assert_eq!(s.read(&mut b).unwrap_or(0), 0);
+                assert_eq!(s.stroom.read(&mut b).unwrap_or(0), 0);
             }
         });
         let rpc = client(&server.url);
@@ -457,6 +486,8 @@ mod tests {
         for lichaam in [
             r#"{"code":-32002,"message":"nep"}"#,
             r#"{"code":-32002,"message":"nep","data":[1]}"#,
+            // De velden van het preflightresultaat als array: geen weigering.
+            r#"{"code":-32002,"message":"nep","data":["AccountNotFound",null,null,null,null,null,null,null,null,null,null,null,null,null]}"#,
             r#"{"code":-32602,"message":"nep","data":{"x":1}}"#,
         ] {
             assert!(matches!(fout(lichaam).2, RpcResponseErrorData::Empty), "{lichaam}");
@@ -496,6 +527,55 @@ mod tests {
         assert!(client("http://127.0.0.1:1").commitment().is_finalized());
     }
 
+    // Het antwoord hoort bij het verzoek: het id telt per client op en elk
+    // ander id is een fout, ook als de rest van het antwoord goed is.
+    #[test]
+    fn sender_eist_het_id_van_het_verzoek() {
+        let server = vast(ok(r#"{"id":"@ID@","result":42}"#));
+        let rpc = client(&server.url);
+        assert_eq!((rpc.get_slot().unwrap(), rpc.get_slot().unwrap()), (42, 42));
+        // Antwoord op het eerste verzoek, herhaald op het tweede.
+        let rpc = client(&vast(ok(r#"{"id":0,"result":42}"#)).url);
+        assert_eq!(rpc.get_slot().unwrap(), 42);
+        assert!(slotfout(&rpc).contains("id hoort niet bij dit verzoek"));
+        for id in [r#""id":1,"#, r#""id":"0","#, r#""id":null,"#, r#""id":0.0,"#, r#""id":[0],"#, ""] {
+            let tekst = slotfout(&client(&vast(ok(&format!(r#"{{{id}"result":42}}"#))).url));
+            assert!(tekst.contains("id hoort niet bij dit verzoek"), "{id}: {tekst}");
+        }
+    }
+
+    #[test]
+    fn sender_error_die_geen_object_is_is_een_ongeldig_antwoord() {
+        for fout in [r#"[-32602,"x"]"#, r#""x""#, "-32602", "true", "false", "[]"] {
+            let tekst = slotfout(&client(&vast(ok(&format!(r#"{{"id":"@ID@","error":{fout}}}"#))).url));
+            assert!(tekst.contains("error is geen object"), "{fout}: {tekst}");
+        }
+    }
+
+    // Niets in de app zet TLS-controle uit of vervangt de vertrouwde
+    // certificaten: ook niet in tests of in een later bestand. De namen staan
+    // hier in delen, anders vindt de test zichzelf.
+    #[test]
+    fn sender_brontest_geen_uitgezette_tls_controle() {
+        let map = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut bestanden: Vec<_> = std::fs::read_dir(map.join("src")).unwrap().map(|b| b.unwrap().path()).collect();
+        bestanden.push(map.join("build.rs"));
+        assert!(bestanden.len() > 9, "bronbestanden niet gevonden");
+        let verboden = [
+            ["dan", "ger"].concat(),
+            ["use_preconfigured", "_tls"].concat(),
+            ["add_root", "_certificate"].concat(),
+            ["tls_built_in", "_root_certs"].concat(),
+        ];
+        for pad in bestanden {
+            assert!(pad.is_file(), "submap in src: neem die hier op: {pad:?}");
+            let bron = std::fs::read_to_string(&pad).unwrap().to_lowercase();
+            for woord in &verboden {
+                assert!(!bron.contains(woord.as_str()), "{} bevat {woord}", pad.display());
+            }
+        }
+    }
+
     // Al het RPC-verkeer via deze module: nergens anders een RpcClient met het
     // transport van de bibliotheek.
     #[test]
@@ -505,6 +585,7 @@ mod tests {
             ("execute", include_str!("execute.rs")),
             ("fee_payer", include_str!("fee_payer.rs")),
             ("lib", include_str!("lib.rs")),
+            ("openstaand", include_str!("openstaand.rs")),
             ("main", include_str!("main.rs")),
             ("passkey_ctap", include_str!("passkey_ctap.rs")),
             ("rpc", include_str!("rpc.rs")),

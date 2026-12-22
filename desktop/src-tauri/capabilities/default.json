@@ -11,6 +11,9 @@
     "allow-request-fee-payer-airdrop",
     "allow-prepare-execute-challenge",
     "allow-execute-action",
+    "allow-openstaande-transactie",
+    "allow-controleer-openstaande-transactie",
+    "allow-geef-openstaande-transactie-vrij",
     "allow-register-passkey",
     "allow-sign-with-passkey"
   ]

@@ -21123,3 +21123,116 @@ programma op devnet is hiervoor niet vergeleken.
 `src-tauri/src/execute.rs`, `lib.rs`, `rpc.rs` en `rpc_sender.rs` (nieuw), `src/main.ts` en `src/executeFout.ts` (nieuw);
 verder `tests/unit/executeFout.ts` en `tests/unit/executeWacht.ts` (nieuw) en deze sectie. Na een onafhankelijke beoordeling
 commit Michel zelf.
+
+## 207. Ronde B-prime-4: de openstaande transactie duurzaam bewaren (2026-12-22)
+
+**Samenvatting.** Na "bevestiging onbekend" stond Execute alleen in de interface uit, en alleen tot herstarten (open punt in
+§206). Nu legt Rust elke transactie vóór het versturen vast op schijf, en weigert `execute_action` zelf zolang dat record er
+is, ook na een herstart of crash. Het record verdwijnt bij een vaststaande uitkomst, na een statuscontrole die bewijst wat er
+gebeurd is, of als de gebruiker het bewust vrijgeeft. Daarnaast zijn drie punten in het transport uit de laatste beoordeling
+hersteld.
+
+Lokale sessie (Claude) op branch `tekstronde-2026-11`, vanaf HEAD `c300c93`. Cargo alleen met `--offline`, tests hooguit op
+127.0.0.1, geen echte RPC-server benaderd. Logs staan buiten de repo in `~/spankwallet-b4-bewijs-2026-12-22/`.
+
+### Transport (`rpc_sender.rs`)
+
+- Een `error` die geen JSON-object is, is een ongeldig antwoord. Serde leest een array als de velden op volgorde, dus
+  `{"error":[-32602,"x"]}` telde als weigering, terwijl de transactie verstuurd kon zijn. Zelfde fout in `data` bij -32002:
+  ook daar telt nu alleen een object.
+- Het `id` in het antwoord moet gelijk zijn aan dat van het verzoek. Ontbrekend, `null`, tekst of een ander getal: ongeldig.
+- Een brontest verbiedt in alle Rust-bronbestanden en `build.rs` elke optie die TLS-controle uitzet of de vertrouwde
+  certificaten vervangt.
+
+### Het record (`openstaand.rs`, nieuw)
+
+- **Inhoud:** handtekening, `lastValidBlockHeight`, `action_nonce`, wallet, tijdstip, versie en een controlegetal over het
+  geheel. Dat laatste omdat een beschadigd getal nog geldige JSON is, en een te lage hoogte vals bewijs zou geven.
+- **`lastValidBlockHeight` is betrouwbaar te krijgen.** `getLatestBlockhash` geeft hash en hoogte in één antwoord, uit dezelfde
+  bank (Agave 4.1.2, `rpc.rs` r.2389). Ook bij een achterlopende node hoort de hoogte dus bij precies deze hash.
+- **Schrijven:** tijdelijk bestand (rechten 600), fsync, hernoemen, fsync van de map; pas daarna versturen. Gaat er iets mis,
+  dan volgt `OpslagFout`, is er niets verstuurd en wordt een al hernoemd record teruggedraaid. De volgorde is ook met
+  `strace` gezien.
+- **Eén tegelijk:** `execute_action`, de statuscontrole en het vrijgeven nemen eerst een exclusieve bestandsvergrendeling. Die
+  geldt ook tussen twee processen van de app en valt vrij als een proces stopt.
+- **Onleesbaar blokkeert ook:** beschadigd, afgekapt, onbekende versie, te groot, geen gewoon bestand, geen leesrecht. Alleen
+  "bestaat niet" telt als geen record.
+
+| uitkomst van `execute_action` | record |
+|---|---|
+| bevestigd, of mislukt op de keten (finalized) | gewist |
+| geweigerd bij het versturen (c in §206) | gewist |
+| bevestiging onbekend | blijft |
+| crash na het schrijven | blijft |
+
+Lukt het wissen na een geslaagde betaling niet, dan blijft de uitkomst "geslaagd", en blokkeert het record tot de volgende
+statuscontrole.
+
+### Status controleren: waarom deze volgorde
+
+Elk verzoek kan bij een andere node uitkomen, en die kan achterlopen. Een oude nonce lijkt altijd "onveranderd". Daarom:
+
+1. **`getEpochInfo` op finalized** geeft slot S en blokhoogte H van dezelfde bank; `getBlockHeight` geeft geen slot. Een
+   achterlopende node meldt een te lage H, nooit een te hoge.
+2. **`getSignatureStatuses` met `searchTransactionHistory`**, pas na stap 1. Finalized met of zonder fout: melden en wissen.
+   "Geen status" telt alleen als het antwoord van slot S of later is. Dat is nog geen bewijs: Agave antwoordt ook `null` als
+   de geschiedenis niet meer beschikbaar is of de opslag daarvan een fout geeft (r.1692-1697).
+3. **De wallet op finalized met `minContextSlot` S**, waarbij de app het slot in het antwoord zelf nakijkt, en de eigenaar.
+   Een geslaagde `execute` verhoogt `action_nonce` in dezelfde transactie, de nonce gaat nooit omlaag en het programma kan een
+   wallet niet sluiten. Staat op S of later nog de nonce uit het record, dan is de betaling niet uitgevoerd.
+
+De grens is precies: een blockhash van leeftijd 150 is nog geldig, dus de transactie kan landen tot en met blokhoogte
+`lastValidBlockHeight + 1`. Is H groter dan `lastValidBlockHeight`, dan zit dat laatste mogelijke blok al in de keten tot S.
+In elk ander geval, ook bij een veranderde nonce, blijft het record staan.
+
+### Vrijgeven en interface
+
+Vrijgeven kan alleen door de eerste 8 tekens van de handtekening over te typen, of bij een onleesbaar record het woord
+VRIJGEVEN. Rust vergelijkt exact; de interface geeft alleen door. De waarschuwing zegt: eerst in een explorer kijken, anders
+betaal je mogelijk dubbel. De interface toont bij het starten en na herladen de volledige handtekening. Execute staat uit tot
+Rust "geen" heeft geantwoord; een fout of onbekend antwoord houdt hem uit.
+
+### Tests en mutaties
+
+- Eerlijk over de volgorde: de code en de tests zijn samen geschreven en waren meteen groen. Het rood-bewijs is daarna
+  geleverd door de nieuwe tests te draaien tegen de oude code of een lege uitvoering: transport 5 rood, zonder record en
+  grendel 12 rood, zonder statuscontrole 6 rood, vrijgeven zonder controle 2 rood, oude interface 9 rood.
+- 60 Rust-mutaties: op de eindstand alle rood. Vijf overleefden eerst; daarvoor zijn tests
+  toegevoegd (fsync-fout van de map, nooit overschrijven, named pipe, client niet op finalized).
+- 19 interfacemutaties: alle rood. Eén overleefde eerst (stand na een uitvoering niet afwachten) en heeft nu een test.
+- Een wisselvallige test bracht een echte fout aan het licht: start een andere draad net een kindproces, dan bleef de
+  vergrendeling na loslaten heel even staan. Nu wordt uitdrukkelijk ontgrendeld. Daarna 25 rondes zonder fout.
+
+| controle | uitkomst |
+|---|---|
+| `cargo test --locked --offline` | 108 geslaagd (was 74), gedraaid in twee delen: 107 en 1 |
+| `cargo check` | geen waarschuwingen |
+| `cargo clippy --all-targets` | alleen de 2 bekende in `fee_payer.rs` |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `tsc --noEmit` in `desktop/` | 0 fouten |
+| `npm run test:unit` | 412 geslaagd (was 401) |
+
+`Cargo.toml` en `Cargo.lock` zijn ongewijzigd.
+
+### Niet getest, en open punten
+
+- **De echte app is niet gedraaid**: geen venster, geen hardware-sleutel, geen echte transactie, geen devnet. Of de drie nieuwe
+  commando's in de app aankomen, is alleen getest op aanmelding in `lib.rs`, `build.rs` en `default.json`.
+- https met een echte RPC-aanbieder is nog steeds niet getest (§206). Nieuw daarbij: of de aanbieder het `id` altijd correct
+  terugstuurt, `minContextSlot` en `searchTransactionHistory` ondersteunt, en `getEpochInfo` toestaat. Zo niet, dan is het
+  gevolg een fout of "geen uitsluitsel", geen verzending.
+- Stroomuitval is niet nagebootst; alleen de volgorde van de systeemaanroepen is gecontroleerd. Op Windows is de fsync van de
+  map niet afgedekt en gelden de rechten 600 niet. Bestandsvergrendeling op een netwerkschijf is niet getest.
+- Het bewijs vertrouwt op een RPC-aanbieder die niet liegt. Een valse `lastValidBlockHeight` of blokhoogte wordt niet ontdekt.
+- Het record bevat geen netwerk. Dat is nu geen probleem omdat de app alleen devnet kent; bij een tweede netwerk moet het erin.
+- Is de nonce door een andere actie op dezelfde wallet veranderd en is er geen status, dan komt er nooit automatisch
+  uitsluitsel. Dan blijft handmatig vrijgeven over.
+- De blokkade geldt voor de hele app, niet per wallet, en alleen op deze computer.
+- De statuscontrole is, net als `execute_action`, een synchroon commando: de interface kan stilstaan, hooguit ongeveer 30 s
+  (drie verzoeken van 10 s). Niet gemeten.
+
+**Stand.** Niet gecommit. In de werkboom: onder `desktop/src-tauri/` `build.rs`, `capabilities/default.json`, `src/execute.rs`,
+`src/lib.rs`, `src/rpc_sender.rs` en `src/openstaand.rs` (nieuw); onder `desktop/` `index.html`, `src/main.ts`,
+`src/executeFout.ts` en `src/openstaandeTransactie.ts` (nieuw); verder `tests/unit/executeFout.ts`,
+`tests/unit/executeWacht.ts`, `tests/unit/openstaandeTransactie.ts` (nieuw) en deze sectie. Na een onafhankelijke beoordeling
+commit Michel zelf.

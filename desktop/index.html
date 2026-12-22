@@ -39,6 +39,18 @@
     </p>
     <button id="execute-btn" disabled>2. Execute: SOL versturen</button>
 
+    <section id="openstaand" hidden>
+      <h2>Openstaande transactie</h2>
+      <p id="openstaand-tekst"></p>
+      <pre id="openstaand-handtekening"></pre>
+      <button id="openstaand-status-btn">Status controleren</button>
+      <div id="openstaand-vrijgeven" hidden>
+        <p id="openstaand-waarschuwing"></p>
+        <input id="openstaand-invoer" type="text" size="12" autocomplete="off" spellcheck="false" />
+        <button id="openstaand-vrijgeven-btn">Handmatig vrijgeven</button>
+      </div>
+    </section>
+
     <div id="preview-root"></div>
     <div id="output"></div>
   </body>

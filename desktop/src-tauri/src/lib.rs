@@ -1,6 +1,7 @@
 mod challenge;
 mod execute;
 mod fee_payer;
+mod openstaand;
 mod passkey_ctap;
 mod rpc;
 mod rpc_sender;
@@ -17,6 +18,9 @@ pub fn run() {
             fee_payer::request_fee_payer_airdrop,
             execute::prepare_execute_challenge,
             execute::execute_action,
+            openstaand::openstaande_transactie,
+            openstaand::controleer_openstaande_transactie,
+            openstaand::geef_openstaande_transactie_vrij,
             passkey_ctap::register_passkey,
             passkey_ctap::sign_with_passkey,
         ])

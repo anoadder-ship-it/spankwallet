@@ -7,8 +7,9 @@ import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST } from "../../desktop/sr
 /**
  * STATUS.md sectie 206: desktop/src/main.ts met de echte desktop/index.html en
  * een nep-invoke. Er loopt nooit meer dan één uitvoering, en een
- * bevestigingskaart die al openstond, komt niet om de blokkade heen. Nepdata,
- * geen echte transactie.
+ * bevestigingskaart die al openstond, komt niet om de blokkade heen. Sinds §207
+ * komt de blokkade van Rust (openstaande_transactie). Nepdata, geen echte
+ * transactie.
  */
 const NEP_HANDTEKENING =
   "2hxGyn4y9Mjkii76BqmxVoNYbTs3tw97bmtZRXnDoZPAw7VZTWhhk1aV11DtFgYGVibPaty4PQLHVLaKrT24NxGU";
@@ -20,6 +21,7 @@ describe("main.ts (desktop): één uitvoering tegelijk, ook met open kaarten (§
   const bewaardeFout = console.error;
   let doc: Document;
   let aanroepen: string[];
+  let stand: unknown;
   let lopend: { klaar: (v: unknown) => void; mislukt: (e: unknown) => void }[];
 
   const rust = async () => {
@@ -47,6 +49,7 @@ describe("main.ts (desktop): één uitvoering tegelijk, ook met open kaarten (§
 
   beforeEach(async () => {
     aanroepen = [];
+    stand = { soort: "geen" };
     lopend = [];
     console.error = () => {};
     const html = fs
@@ -63,6 +66,8 @@ describe("main.ts (desktop): één uitvoering tegelijk, ook met open kaarten (§
         switch (cmd) {
           case "fee_payer_exists":
             return new Promise(() => {});
+          case "openstaande_transactie":
+            return Promise.resolve(stand);
           case "register_passkey":
             return Promise.resolve({ compressedPublicKeyB64url: "AgIC", credentialIdB64url: "AAAA" });
           case "prepare_execute_challenge":
@@ -127,6 +132,7 @@ describe("main.ts (desktop): één uitvoering tegelijk, ook met open kaarten (§
     const tweede = await openKaart();
     eerste.click();
     await rust();
+    stand = { soort: "openstaand", handtekening: NEP_HANDTEKENING, wallet: "nep", tijdstip: 1 };
     lopend[0].mislukt({ kind: "BevestigingOnbekend", message: `Bevestiging onbekend:\n${NEP_HANDTEKENING}\n(reden: nep)` });
     await rust();
     assert.isTrue(executeKnop().disabled);

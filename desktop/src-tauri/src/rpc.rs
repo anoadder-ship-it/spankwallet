@@ -3,6 +3,7 @@
 // testen. Eigen, klein bestand i.p.v. de constante in execute.rs of
 // fee_payer.rs te laten staan - beide hebben 'm nodig (execute.rs voor
 // challenge-opbouw/tx-verzending, fee_payer.rs voor de airdrop-knop).
+use crate::rpc_sender::client_voor_url;
 use solana_rpc_client::rpc_client::RpcClient;
 
 // Helius-devnet-sleutel (STATUS.md sectie 194). De sleutel is een geheim en
@@ -50,7 +51,7 @@ pub fn devnet_rpc_url() -> Result<String, String> {
 }
 
 pub fn rpc_client() -> Result<RpcClient, String> {
-    devnet_rpc_url().map(RpcClient::new)
+    devnet_rpc_url().and_then(client_voor_url)
 }
 
 // STATUS.md sectie 195: een RPC-fout mag de sleutel nooit naar de UI of een
@@ -58,10 +59,9 @@ pub fn rpc_client() -> Result<RpcClient, String> {
 // netwerkfout, time-out of HTTP-foutstatus de volledige URL, mét
 // `?api-key=...`, in de fouttekst, en de RPC-client geeft die ongewijzigd
 // door. Elke plek die een RPC-fout tot tekst maakt, gaat daarom via
-// rpc_error_text(). De bibliotheek kan de URL ook zelf uit de fout halen
-// (`without_url`), maar daarvoor moet deze crate het fouttype kunnen noemen,
-// en dat vraagt een extra afhankelijkheid in Cargo.toml; zolang die er niet is,
-// gebeurt alles hier op de tekst.
+// rpc_error_text(). Sinds §206 haalt het eigen transport (rpc_sender.rs) de
+// URL al bij de bron uit de fout (`without_url`); deze filter op de tekst
+// blijft de laatste grens.
 //
 // Volgorde: (1) van elke http(s)-URL valt de query weg, (2) de waarde van elke
 // api-key-parameter (ook URL-gecodeerd) wordt vervangen, (3) de sleutel van

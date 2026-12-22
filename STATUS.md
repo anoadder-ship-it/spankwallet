@@ -21000,3 +21000,126 @@ De app roept aan: `get_account` (nu vervangen), `get_balance`, `get_latest_block
 
 **Stand.** Niet gecommit. Wijzigingen in de werkboom: `desktop/src-tauri/src/execute.rs` en deze sectie. Na een
 onafhankelijke beoordeling commit Michel zelf.
+
+## 206. Ronde B-prime-3 en 3H: transacties veilig bevestigen in de desktop-app (2026-12-21, hersteld 2026-12-22)
+
+**Samenvatting.** `execute_action` gebruikte `send_and_confirm_transaction` van `solana-rpc-client` 3.1.14. Dat kan ná het
+versturen in paniek raken, eindeloos wachten, of een gewone fout geven zonder handtekening. De gebruiker kan dan opnieuw
+goedkeuren terwijl de eerste transactie al uitgevoerd is: dubbele betaling. Ronde B-prime-3 verving dat door
+`verstuur_en_bevestig` met vier uitkomsten, waaronder "bevestiging onbekend". Een onafhankelijke beoordeling vond daarin
+nog fouten; ronde B-prime-3H herstelt die. De belangrijkste: het transport van de bibliotheek stuurde `sendTransaction` bij
+HTTP 429 zelf opnieuw en raakte in paniek bij vreemde antwoorden. Al het RPC-verkeer van de app loopt nu via een eigen
+transport, `desktop/src-tauri/src/rpc_sender.rs`.
+
+Lokale sessies (Claude) op branch `tekstronde-2026-11`; 3H vanaf HEAD `6d900b0`. Cargo draaide alleen met `--offline`, tests
+gebruikten hooguit 127.0.0.1, en er is geen echte RPC-server benaderd. Logs staan buiten de repo in
+`~/spankwallet-b3-bewijs-2026-12-21/` en `~/spankwallet-b3h-bewijs-2026-12-22/` (met `SHA256SUMS`).
+
+Los van deze ronde staat commit `6d900b0`, "client en desktop: vite 6.4.6 (CVE-2026-140097)": alleen de vier npm-bestanden.
+
+### Wat de eerste versie van deze sectie fout had
+
+| bewering | wat klopt |
+|---|---|
+| een onleesbaar antwoord geeft een fout van die ronde, geen paniek | Alleen getest met een nep-transport. In `HttpSender` (`http_sender.rs`) geeft `json["error"]` paniek bij een array, tekst, getal of `true`, en `error_for_status().unwrap_err()` bij 300, 304 en 302 zonder `Location`. Ook ná het versturen. |
+| 429-herhaling is onschadelijk: dezelfde transactie kan maar één keer landen | Dat laatste klopt, maar het antwoord op de herhaling zegt niets over het eerste verzoek. Is de eerste doorgestuurd en krijgt de tweede bijvoorbeeld `BlockhashNotFound`, dan meldde de app "geweigerd" terwijl de betaling kon landen. |
+| "verlopen" op finalized betekent zeker dat de transactie niet meer kan landen | Onjuist. Een achterlopende node geeft ook voor een verse blockhash `false`. De poll stopte dan na één ronde. |
+| de weigercodes komen uit kennis van Agave, servercode niet nagelezen | Nu nagelezen, zie hieronder. |
+
+### Wat Agave doet (v4.1.2, `rpc/src/rpc.rs`, gelezen in de lokale kopie)
+
+- `sendTransaction` (r.3840-3986): elke fout komt vóór `_send_transaction`. Die functie (r.2715-2740) geeft zelf altijd de
+  handtekening terug; lukt het doorgeven aan de verzenddienst niet, dan is dat alleen een logregel. Een goed antwoord
+  bewijst dus niet dat er is doorgestuurd.
+- Mogelijke fouten zijn daar alleen -32602 (decoderen, ongeldige transactie), -32016, -32005 en -32002. Een onjuiste
+  handtekening komt terug als -32002. De codes -32003, -32006, -32013 en -32015 geeft deze versie niet bij
+  `sendTransaction`; ze blijven in de lijst voor nodes met een andere versie.
+- -32005 en `BlockhashNotFound` zeggen iets over de node (achterlopend), niet over de transactie.
+- Dit geldt voor Agave zelf. Wat een proxy of RPC-aanbieder ervoor doet, is hiermee niet bekend.
+
+### Ontwerp
+
+**Transport (`rpc_sender.rs`).** Eén verzoek per aanroep, ook bij 429. Geen doorverwijzingen. Tijdsgrens 10 s over het hele
+verzoek, tot en met de laatste byte. Maximaal 1 MiB antwoord, geteld na uitpakken. Elke aanroep een nieuwe verbinding, zodat
+de HTTP-laag ook niet zelf herhaalt op een net gesloten verbinding; dat kost per verzoek een extra TLS-opbouw. Een antwoord
+dat geen JSON-object met `result` of `error` is, is een fout; `result` en `error` tegelijk ook. Een JSON-RPC-fout houdt
+code, bericht en, bij -32002 en -32005, de data. De URL met sleutel gaat bij de bron uit de fout, en de tekstfilter uit §195
+en §196 blijft de laatste grens. `rpc_client()` is de enige plek waar de app een client maakt; een brontest bewaakt dat.
+
+`reqwest` is nu een directe afhankelijkheid: `=0.12.28`, zonder standaardfeatures, met `rustls-tls`. Dat is wat
+`solana-rpc-client` al gebruikte (rustls met webpki-roots). In `Cargo.lock` is precies één regel bijgekomen,
+`"reqwest 0.12.28"` in de dependencylijst van de app. Wie `solana-rpc-client` bijwerkt, moet de vaste versie meenemen.
+
+**Versturen en bevestigen (`verstuur_en_bevestig`, `execute.rs:442`).** Eén keer versturen, daarna elke 500 ms de status van
+de eigen handtekening opvragen, tot 60 s na het begin. Op de tijdsgrens volgt nog één opvraag. De controle met
+`isBlockhashValid` is weg.
+
+| uitkomst | wanneer | resultaat |
+|---|---|---|
+| a | status finalized, zonder fout | `Ok(handtekening)` |
+| b | status finalized, met transactiefout | `TransactieMislukt`, met handtekening |
+| c | weigering bij versturen | `RpcError`, geen poll |
+| d | al het andere | `BevestigingOnbekend`, met handtekening op een eigen regel en de reden |
+
+c geldt alleen voor -32002 met een leesbare transactiefout, en voor -32003, -32006, -32013, -32015, -32016 en -32602. Nooit
+voor `AlreadyProcessed`, `BlockhashNotFound` of -32005: die gaan pollen. Een onterechte c kan tot een dubbele betaling
+leiden, een onterechte d kost een controle. Een mislukte of tegenstrijdige statusopvraag breekt de poll niet af. Zegt
+`confirmationStatus` iets anders dan finalized, dan telt de status als "nog niet"; ontbreekt het veld, dan beslist
+`confirmations`.
+
+**Interface (`main.ts`, `executeFout.ts`).** Uitkomst d wordt niet als "mislukt" getoond en zet Execute uit tot de app
+opnieuw start. De tekst zegt nu: kopieer eerst de handtekening, na herstarten is die weg. Nieuw: Execute staat uit zolang
+een uitvoering loopt, en vlak voor `runExecuteAction` wordt opnieuw gecontroleerd. Voorheen kon een kaart die al openstond
+de blokkade na d omzeilen en een tweede `execute_action` starten.
+
+**Nonce (open punt gesloten, gelezen in `programs/spankwallet/src/instructions.rs`).** `execute` eist via
+`check_current_action_nonce` (r.613) dat de meegestuurde nonce gelijk is aan die in de wallet, bouwt de challenge met die
+waarde en verhoogt hem in dezelfde instructie (`consume_action_nonce`, r.628). Van twee goedkeuringen met dezelfde nonce kan
+er dus hooguit één slagen. Na het landen leest `prepare_execute_challenge` de nieuwe nonce en is een tweede goedkeuring
+gewoon geldig: daartegen beschermen alleen uitkomst d en de blokkade in de interface. Dit is de broncode in de repo; het
+programma op devnet is hiervoor niet vergeleken.
+
+### Rood, groen en mutaties (3H)
+
+- Nieuwe Rust-tests met het oude transport: 12 rood. Met de oude productiecode van `execute.rs`: 17 rood; een deel daarvan
+  alleen doordat de oude code nog `isBlockhashValid` vraagt, wat de nepserver niet toestaat.
+- Nieuwe interfacetests (`tests/unit/executeWacht.ts`, de echte `main.ts` met `index.html` in jsdom) tegen de oude
+  `main.ts`: 3 van 3 rood.
+- De transporttests gebruiken een echte server op 127.0.0.1: `[]`, `"ok"`, `1`, `true`, `null`, `{}`, een batch, 300, 302
+  zonder `Location`, 304, 429, 500, 502, doorverwijzingen met `Location`, te grote en ingepakte antwoorden, en een stille en
+  een druppelende server. Bij 429 ontvangt de server precies 1 verzoek.
+- 41 Rust-mutaties, waaronder alle eerdere overlevers die nog van toepassing zijn: 40 rood. Eén daarvan (`{}` lezen als
+  `null`) overleefde eerst en is rood na een extra controle. De ene overlever is het weghalen van `retry::never()`: die
+  standaardherhaling van reqwest geldt alleen voor protocolweigeringen van HTTP/2, dat hier niet aanstaat.
+- 8 interfacemutaties: alle rood.
+
+### Metingen (in de repo)
+
+| controle | uitkomst |
+|---|---|
+| `cargo test --locked --offline` | 74 geslaagd, 0 mislukt (31 van vóór §206), gedraaid in twee delen: 73 en 1 |
+| `cargo check` | geen waarschuwingen |
+| `cargo clippy --all-targets` | alleen de 2 bekende in `fee_payer.rs` |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `tsc --noEmit` in `desktop/` | 0 fouten |
+| `npm run test:unit` | 401 geslaagd |
+
+### Niet getest, en open punten
+
+- **https met het nieuwe transport is niet getest.** Zonder netwerk is alleen gezien dat de client een TLS-handshake begint.
+  Certificaatcontrole en een echte RPC-aanbieder zijn niet doorlopen. Doe vóór gebruik een echte aanroep op devnet.
+- Ook de echte app met een echte sleutel en transactie is niet gedraaid.
+- **De handtekening wordt niet opgeslagen.** Na herstarten is hij weg en is de blokkade opgeheven. Opslag komt in een
+  volgende ronde; een knop "status controleren" past daarbij.
+- `execute_action` is een synchroon Tauri-commando. Voor zover bekend draait dat op de hoofdthread, dus de interface kan
+  stilstaan tijdens het wachten: tot ongeveer 70 s vanaf het versturen (60 s plus een laatste verzoek van 10 s), en
+  daarvoor hooguit 20 s voor saldo en blockhash. Niet gemeten.
+- Een 429 bij saldo, blockhash of wallet-account is nu meteen een fout; opnieuw proberen is aan de gebruiker. Er is dan nog
+  niets verstuurd. De poll doet tot ongeveer 120 verzoeken per transactie; niet gemeten tegen de limieten van de aanbieder.
+- `request_airdrop` van de bibliotheek vervangt elke fout door een tekst over de limiet. De app meldt dus ook bij een andere
+  oorzaak "rate-gelimiteerd". Dat was al zo.
+
+**Stand.** Niet gecommit. In de werkboom, onder `desktop/`: `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`,
+`src-tauri/src/execute.rs`, `lib.rs`, `rpc.rs` en `rpc_sender.rs` (nieuw), `src/main.ts` en `src/executeFout.ts` (nieuw);
+verder `tests/unit/executeFout.ts` en `tests/unit/executeWacht.ts` (nieuw) en deze sectie. Na een onafhankelijke beoordeling
+commit Michel zelf.

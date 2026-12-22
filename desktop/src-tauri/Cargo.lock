@@ -6353,6 +6353,7 @@ dependencies = [
  "iota_stronghold",
  "p256",
  "rand 0.8.7",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "solana-rpc-client",

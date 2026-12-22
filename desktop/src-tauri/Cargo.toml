@@ -33,6 +33,10 @@ serde_json = "1"
 bs58 = "0.5"
 solana-sdk = "3"
 solana-rpc-client = "3"
+# §206: alleen voor src/rpc_sender.rs. Exact de versie en TLS-features die
+# solana-rpc-client al gebruikt (rustls met webpki-roots), dus geen extra
+# pakketversie. Werk je solana-rpc-client bij, werk dan deze regel mee bij.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
 solana-secp256r1-program = "3"
 p256 = "0.13"
 base64 = "0.22"

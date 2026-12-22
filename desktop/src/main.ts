@@ -4,7 +4,7 @@ import { showExecutePreview } from "./executePreview";
 import { runExecuteAction } from "./executeAction";
 import { showFeePayerSetupCard } from "./feePayerSetupCard";
 import { showFeePayerUnlockCard } from "./feePayerUnlockCard";
-import { errorText } from "./errorText";
+import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST, executeFoutWeergave } from "./executeFout";
 import { PublicKey } from "@solana/web3.js";
 
 const RP_ID = window.location.hostname || "localhost";
@@ -12,6 +12,22 @@ const RP_ORIGIN = window.location.origin;
 
 let lastCredentialId: Uint8Array | null = null;
 let lastPasskeyPublicKey: Uint8Array | null = null;
+// §206: na BevestigingOnbekend blijft Execute uit tot de app opnieuw start.
+let executeGeblokkeerd = false;
+// §206: er loopt nooit meer dan één uitvoering.
+let executeLoopt = false;
+
+// Waarom Execute nu niet mag, of null als het mag.
+function executeWeigering(): string | null {
+  if (executeGeblokkeerd) return EXECUTE_GEBLOKKEERD_TEKST;
+  if (executeLoopt) return EXECUTE_LOOPT_TEKST;
+  return null;
+}
+
+function werkExecuteKnopBij(): void {
+  (document.getElementById("execute-btn") as HTMLButtonElement).disabled =
+    !lastPasskeyPublicKey || executeWeigering() !== null;
+}
 
 const outputEl = () => document.getElementById("output")!;
 
@@ -59,7 +75,7 @@ async function registerPasskey(): Promise<void> {
     log("add_passkey-flow (secties 11-15), ondertekend door PASSKEY 1. Vul daarna");
     log("hierboven het wallet-PDA-adres in en klik op stap 2.");
 
-    (document.getElementById("execute-btn") as HTMLButtonElement).disabled = false;
+    werkExecuteKnopBij();
   } catch (err) {
     log("FOUT bij passkey-registratie: " + String(err));
     console.error(err);
@@ -67,6 +83,11 @@ async function registerPasskey(): Promise<void> {
 }
 
 async function runExecute(): Promise<void> {
+  const weigering = executeWeigering();
+  if (weigering) {
+    log(weigering);
+    return;
+  }
   if (!lastCredentialId || !lastPasskeyPublicKey) {
     log("Registreer eerst een passkey (stap 1).");
     return;
@@ -101,6 +122,16 @@ async function runExecute(): Promise<void> {
     log("Geannuleerd - geen PIN ingevoerd.");
     return;
   }
+  // Opnieuw controleren: de kaart kan al open hebben gestaan toen een andere
+  // uitvoering begon of onbekend eindigde. Tussen deze controle en
+  // runExecuteAction staat bewust geen await.
+  const weigeringNu = executeWeigering();
+  if (weigeringNu) {
+    log(weigeringNu);
+    return;
+  }
+  executeLoopt = true;
+  werkExecuteKnopBij();
   log("ctap-hid-fido2 wordt rechtstreeks vanuit Rust aangeroepen - raak je hardware-sleutel");
   log("aan wanneer gevraagd.");
 
@@ -118,9 +149,13 @@ async function runExecute(): Promise<void> {
     log("SUCCES - execute-transactie bevestigd op devnet. Signature:");
     log(signature);
   } catch (err: any) {
-    const message = errorText(err);
-    log("FOUT bij execute_action: " + message);
+    const weergave = executeFoutWeergave(err);
+    for (const regel of weergave.regels) log(regel);
+    if (weergave.executeBlokkeren) executeGeblokkeerd = true;
     console.error(err);
+  } finally {
+    executeLoopt = false;
+    werkExecuteKnopBij();
   }
 }
 

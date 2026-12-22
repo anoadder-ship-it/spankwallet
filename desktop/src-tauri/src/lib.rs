@@ -3,6 +3,7 @@ mod execute;
 mod fee_payer;
 mod passkey_ctap;
 mod rpc;
+mod rpc_sender;
 mod secp256r1;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

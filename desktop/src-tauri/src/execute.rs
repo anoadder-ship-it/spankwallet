@@ -16,7 +16,10 @@ use crate::rpc::{rpc_client, rpc_error_text};
 use crate::secp256r1::{build_secp256r1_instruction, der_signature_to_raw_low_s};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use solana_rpc_client::api::client_error::{Error as ClientError, ErrorKind as ClientErrorKind};
 use solana_rpc_client::api::config::{RpcAccountInfoConfig, UiAccountEncoding};
+use solana_rpc_client::api::request::RpcError;
+use solana_rpc_client::api::response::{TransactionConfirmationStatus, TransactionError};
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_sdk::{
     account::Account,
@@ -29,6 +32,7 @@ use solana_sdk::{
     transaction::Transaction,
 };
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 use tauri::State;
 
 const EXECUTE_DISCRIMINATOR: [u8; 8] = [0x82, 0xdd, 0xf2, 0x9a, 0x0d, 0xc1, 0xbd, 0x1d];
@@ -44,6 +48,10 @@ pub enum ExecuteError {
     InsufficientFeePayerBalance,
     RpcError(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
     Internal(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
+    // §206: uitkomst b (transactiefout op de commitment van de client) en d
+    // (mogelijk al uitgevoerd). De tekst bevat de volledige handtekening.
+    TransactieMislukt(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
+    BevestigingOnbekend(#[serde(serialize_with = "crate::rpc::serialize_redacted")] String),
 }
 
 impl std::fmt::Debug for ExecuteError {
@@ -55,6 +63,8 @@ impl std::fmt::Debug for ExecuteError {
             ExecuteError::InsufficientFeePayerBalance => f.write_str("InsufficientFeePayerBalance"),
             ExecuteError::RpcError(text) => crate::rpc::debug_redacted(f, "RpcError", text),
             ExecuteError::Internal(text) => crate::rpc::debug_redacted(f, "Internal", text),
+            ExecuteError::TransactieMislukt(text) => crate::rpc::debug_redacted(f, "TransactieMislukt", text),
+            ExecuteError::BevestigingOnbekend(text) => crate::rpc::debug_redacted(f, "BevestigingOnbekend", text),
         }
     }
 }
@@ -276,13 +286,201 @@ pub fn execute_action(
     let mut transaction = Transaction::new_unsigned(message);
     transaction.signatures = vec![Signature::from(fee_payer_signature_bytes)];
 
-    let signature = rpc
-        .send_and_confirm_transaction(&transaction)
-        .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
+    let signature = verstuur_en_bevestig(&rpc, &transaction, STANDAARD_BEVESTIGTIJDEN)?;
 
     Ok(ExecuteActionResult {
         signature: signature.to_string(),
     })
+}
+
+// §206: versturen en bevestigen, in plaats van send_and_confirm_transaction
+// van solana-rpc-client 3.1.14. Die vraagt de status met `result.value[0]`
+// (paniek bij een lege lijst, nadat de transactie al verstuurd is), heeft een
+// statuslus zonder tijdsgrens en breekt af op de eerste fout bij een
+// statusopvraag. In al die gevallen kan de transactie al uitgevoerd zijn,
+// terwijl de gebruiker een fout ziet en opnieuw goedkeurt: dubbele betaling.
+//
+// Eén keer versturen (het transport in rpc_sender.rs herhaalt niets), daarna de
+// status opvragen tot er uitsluitsel is of de tijdsgrens is bereikt. Of de
+// blockhash nog geldig is, wordt bewust niet gevraagd: een achterlopende node
+// geeft daar een verkeerd antwoord op, ook voor een verse blockhash.
+//
+// Vier uitkomsten:
+// a. bevestigd op de commitment van de client, zonder fout: Ok(handtekening);
+// b. status met een transactiefout op die commitment: TransactieMislukt;
+// c. de server weigert bij het versturen (zie beoordeel_verzendfout): RpcError;
+// d. al het andere: BevestigingOnbekend, met de volledige handtekening.
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bevestigtijden {
+    pub interval: Duration,
+    pub tijdsgrens: Duration,
+}
+
+pub(crate) const STANDAARD_BEVESTIGTIJDEN: Bevestigtijden = Bevestigtijden {
+    interval: Duration::from_millis(500),
+    tijdsgrens: Duration::from_secs(60),
+};
+
+enum Verzendfout {
+    // c: de server heeft de transactie niet doorgestuurd.
+    Geweigerd(String),
+    // Preflight zegt "AlreadyProcessed": de transactie bestaat al; pollen.
+    AlVerwerkt,
+    // Onbekend of de transactie de server bereikte; pollen.
+    Onbekend(String),
+}
+
+// JSON-RPC-foutcodes die als weigering gelden. In Agave 4.1.2 (rpc/src/rpc.rs,
+// send_transaction) komt elke fout vóór het doorsturen, en geeft
+// sendTransaction van deze lijst alleen -32602 en -32016; de andere staan erin
+// voor nodes met een andere versie. Tussen de app en Agave kan een proxy staan,
+// dus elke code buiten de lijst (bijvoorbeeld -32603) en elke fout zonder
+// JSON-RPC-antwoord (time-out, verbroken verbinding, HTTP-status, ongeldig
+// antwoord, afwijkende handtekening) geldt als onbekend. Bewust niet in de
+// lijst: -32005 (node niet gezond), dat zegt iets over de node en niet over de
+// transactie.
+const WEIGERCODES_VOOR_DOORSTUREN: [i64; 6] = [
+    -32003, // handtekening klopt niet
+    -32006, // precompilecontrole mislukt
+    -32013, // aantal handtekeningen klopt niet
+    -32015, // transactieversie niet ondersteund
+    -32016, // minimale context-slot niet bereikt
+    -32602, // ongeldige parameters (transactie niet te decoderen)
+];
+const PREFLIGHT_MISLUKT: i64 = -32002;
+
+fn beoordeel_verzendfout(fout: &ClientError) -> Verzendfout {
+    let tekst = rpc_error_text(fout);
+    let ClientErrorKind::RpcError(RpcError::RpcResponseError { code, .. }) = fout.kind() else {
+        return Verzendfout::Onbekend(tekst);
+    };
+    if *code == PREFLIGHT_MISLUKT {
+        // Alleen een gelezen preflightresultaat met een transactiefout telt als
+        // weigering; zonder leesbare data is niet te zien wat er misging.
+        return match fout.kind().get_transaction_error() {
+            Some(TransactionError::AlreadyProcessed) => Verzendfout::AlVerwerkt,
+            // Een achterlopende node kent een verse blockhash nog niet; dat
+            // zegt niets over de transactie.
+            Some(TransactionError::BlockhashNotFound) => Verzendfout::Onbekend(tekst),
+            Some(_) => Verzendfout::Geweigerd(tekst),
+            None => Verzendfout::Onbekend(tekst),
+        };
+    }
+    if WEIGERCODES_VOOR_DOORSTUREN.contains(code) {
+        Verzendfout::Geweigerd(tekst)
+    } else {
+        Verzendfout::Onbekend(tekst)
+    }
+}
+
+enum Statusronde {
+    // Status op de vereiste commitment: Ok (a) of de transactiefout (b).
+    Klaar(Result<(), String>),
+    // Nog geen status, of alleen onder de vereiste commitment.
+    NogNiet(String),
+    // Deze opvraag gaf geen bruikbaar antwoord.
+    Fout(String),
+}
+
+// Het type van de status (TransactionStatus) en van de commitment worden hier
+// niet genoemd: ze zijn alleen bereikbaar via crates die geen directe
+// afhankelijkheid zijn. De commitment komt steeds van de client zelf
+// (rpc.commitment(); standaard finalized).
+fn vraag_status(rpc: &RpcClient, handtekening: &Signature) -> Statusronde {
+    let commitment = rpc.commitment();
+    let lijst = match rpc.get_signature_statuses(std::slice::from_ref(handtekening)) {
+        Ok(antwoord) => antwoord.value,
+        Err(e) => return Statusronde::Fout(format!("statusopvraag mislukt: {}", rpc_error_text(&e))),
+    };
+    if lijst.len() != 1 {
+        return Statusronde::Fout(format!("statuslijst met {} elementen, verwacht 1", lijst.len()));
+    }
+    let Some(Some(status)) = lijst.into_iter().next() else {
+        return Statusronde::NogNiet("nog geen status".to_string());
+    };
+    if status.err.is_some() != status.status.is_err() {
+        return Statusronde::Fout("status en err in het antwoord spreken elkaar tegen".to_string());
+    }
+    // Strenger dan satisfies_commitment, dat bij finalized alleen naar
+    // `confirmations` kijkt: een meegestuurde confirmationStatus moet het
+    // niveau ook halen. Een tegenstrijdig antwoord blijft zo "nog niet".
+    let haalt_commitment = status.satisfies_commitment(commitment)
+        && match (&status.confirmation_status, commitment.is_finalized()) {
+            (Some(niveau), true) => *niveau == TransactionConfirmationStatus::Finalized,
+            _ => true,
+        };
+    if !haalt_commitment {
+        return Statusronde::NogNiet(format!(
+            "laatst gezien: {:?} in slot {}{}",
+            status.confirmation_status(),
+            status.slot,
+            if status.err.is_some() { ", met transactiefout" } else { "" }
+        ));
+    }
+    match status.err {
+        None => Statusronde::Klaar(Ok(())),
+        Some(fout) => Statusronde::Klaar(Err(fout.to_string())),
+    }
+}
+
+fn bevestiging_onbekend(handtekening: &Signature, reden: &str) -> ExecuteError {
+    // De handtekening staat vóór de reden en op een eigen regel: de RPC-
+    // foutfilter knipt na een URL tot aan witruimte, en een base58-
+    // handtekening heeft geen streepje of `%`, dus geen sleutelvorm.
+    ExecuteError::BevestigingOnbekend(format!(
+        "Bevestiging onbekend: de transactie is mogelijk al uitgevoerd. \
+         Kopieer eerst deze handtekening (na herstarten van de app is die weg) \
+         en controleer hem voordat je opnieuw goedkeurt:\n{handtekening}\n(reden: {reden})"
+    ))
+}
+
+fn transactie_mislukt(handtekening: &Signature, niveau: &str, fout: &str) -> ExecuteError {
+    ExecuteError::TransactieMislukt(format!("Transactie mislukt (status {niveau}): {fout}. Handtekening:\n{handtekening}"))
+}
+
+pub(crate) fn verstuur_en_bevestig(
+    rpc: &RpcClient,
+    transactie: &Transaction,
+    tijden: Bevestigtijden,
+) -> Result<Signature, ExecuteError> {
+    // De handtekening is vóór het versturen bekend; die wordt gevolgd, niet
+    // wat de server teruggeeft.
+    let handtekening = match transactie.signatures.first() {
+        Some(h) if *h != Signature::default() => *h,
+        _ => return Err(ExecuteError::Internal("transactie is niet ondertekend".to_string())),
+    };
+    let niveau = format!("{:?}", rpc.commitment().commitment);
+    let start = Instant::now();
+
+    let verzendnotitie = match rpc.send_transaction(transactie) {
+        Ok(_) => None,
+        Err(e) => match beoordeel_verzendfout(&e) {
+            Verzendfout::Geweigerd(tekst) => return Err(ExecuteError::RpcError(tekst)),
+            Verzendfout::AlVerwerkt => Some("de server meldde AlreadyProcessed".to_string()),
+            Verzendfout::Onbekend(tekst) => Some(format!("geen duidelijk antwoord: {tekst}")),
+        },
+    };
+    let onbekend = |reden: String| {
+        let reden = match &verzendnotitie {
+            Some(notitie) => format!("{reden}; bij versturen: {notitie}"),
+            None => reden,
+        };
+        bevestiging_onbekend(&handtekening, &reden)
+    };
+
+    loop {
+        let reden = match vraag_status(rpc, &handtekening) {
+            Statusronde::Klaar(Ok(())) => return Ok(handtekening),
+            Statusronde::Klaar(Err(fout)) => return Err(transactie_mislukt(&handtekening, &niveau, &fout)),
+            Statusronde::NogNiet(tekst) | Statusronde::Fout(tekst) => tekst,
+        };
+        let verstreken = start.elapsed();
+        if verstreken >= tijden.tijdsgrens {
+            return Err(onbekend(format!("geen bevestiging op {niveau} binnen {:?}; {reden}", tijden.tijdsgrens)));
+        }
+        std::thread::sleep(tijden.interval.min(tijden.tijdsgrens.saturating_sub(verstreken)));
+    }
 }
 
 // §205: lees_account met de ingebouwde nepclient van solana-rpc-client (geen
@@ -432,5 +630,684 @@ mod tests {
         assert_eq!(nieuw, referentie);
         assert_eq!(referentie[0].0, "getAccountInfo");
         assert_eq!(referentie[0].1[1]["encoding"], "base64+zstd");
+    }
+
+    // §206: verstuur_en_bevestig met een nepserver (eigen RpcSender, geen
+    // netwerk). Het script krijgt de methode en het hoeveelste verzoek met die
+    // methode (vanaf 0); alle verzoeken worden vastgelegd.
+    use solana_rpc_client::api::request::{RpcError, RpcResponseErrorData};
+
+    type Script = dyn Fn(&str, usize) -> ClientResult<Value> + Send + Sync;
+
+    #[derive(Clone)]
+    struct NepServer {
+        script: Arc<Script>,
+        verzoeken: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl RpcSender for NepServer {
+        fn send<'a, 'b>(
+            &'a self,
+            request: RpcRequest,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = ClientResult<Value>> + Send + 'b>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            let methode = request.to_string();
+            let mut verzoeken = self.verzoeken.lock().unwrap();
+            let n = verzoeken.iter().filter(|(m, _)| *m == methode).count();
+            verzoeken.push((methode.clone(), params));
+            drop(verzoeken);
+            let antwoord = (self.script)(&methode, n);
+            Box::pin(async move { antwoord })
+        }
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+        fn url(&self) -> String {
+            "nepserver".to_string()
+        }
+    }
+
+    const TESTTIJDEN: Bevestigtijden =
+        Bevestigtijden { interval: Duration::from_millis(1), tijdsgrens: Duration::from_millis(200) };
+
+    fn nep_transactie(handtekening: [u8; 64]) -> Transaction {
+        let ix = Instruction { program_id: SPANKWALLET_PROGRAM_ID, accounts: vec![], data: vec![1] };
+        let message = Message::new_with_blockhash(&[ix], Some(&NEP_OWNER), &Hash::new_from_array([0x44; 32]));
+        let mut tx = Transaction::new_unsigned(message);
+        tx.signatures = vec![Signature::from(handtekening)];
+        tx
+    }
+
+    const EIGEN: [u8; 64] = [0x55; 64];
+
+    struct Uitslag {
+        resultaat: Result<Signature, ExecuteError>,
+        verzoeken: Vec<(String, Value)>,
+        duur: Duration,
+    }
+
+    impl Uitslag {
+        fn aantal(&self, methode: &str) -> usize {
+            self.verzoeken.iter().filter(|(m, _)| m == methode).count()
+        }
+        fn onbekend(&self) -> &str {
+            match &self.resultaat {
+                Err(ExecuteError::BevestigingOnbekend(tekst)) => tekst,
+                andere => panic!("verwacht BevestigingOnbekend, kreeg {andere:?}"),
+            }
+        }
+    }
+
+    // Draait verstuur_en_bevestig in een eigen thread, van buitenaf begrensd op
+    // 10 seconden: een lus zonder tijdsgrens maakt de test rood in plaats van
+    // de testrun te laten hangen.
+    fn draai_tijden(
+        tx: Transaction,
+        tijden: Bevestigtijden,
+        script: impl Fn(&str, usize) -> ClientResult<Value> + Send + Sync + 'static,
+    ) -> Uitslag {
+        let server = NepServer { script: Arc::new(script), verzoeken: Arc::default() };
+        let verzoeken = server.verzoeken.clone();
+        let (zender, ontvanger) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rpc = RpcClient::new_sender(server, RpcClientConfig::default());
+            let start = Instant::now();
+            let resultaat = verstuur_en_bevestig(&rpc, &tx, tijden);
+            let _ = zender.send((resultaat, start.elapsed()));
+        });
+        let (resultaat, duur) = ontvanger
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("verstuur_en_bevestig eindigt niet binnen 10 seconden"));
+        let verzoeken = verzoeken.lock().unwrap().clone();
+        Uitslag { resultaat, verzoeken, duur }
+    }
+
+    fn draai_met(tx: Transaction, script: impl Fn(&str, usize) -> ClientResult<Value> + Send + Sync + 'static) -> Uitslag {
+        draai_tijden(tx, TESTTIJDEN, script)
+    }
+
+    fn draai(script: impl Fn(&str, usize) -> ClientResult<Value> + Send + Sync + 'static) -> Uitslag {
+        draai_met(nep_transactie(EIGEN), script)
+    }
+
+    fn eigen_handtekening() -> String {
+        Signature::from(EIGEN).to_string()
+    }
+
+    fn lijst(value: Value) -> ClientResult<Value> {
+        Ok(antwoord(value))
+    }
+
+    fn status(niveau: &str, fout: Option<Value>) -> Value {
+        let confirmations = if niveau == "finalized" { Value::Null } else { json!(3) };
+        let legacy = match &fout {
+            None => json!({ "Ok": null }),
+            Some(f) => json!({ "Err": f }),
+        };
+        json!({
+            "slot": 7,
+            "confirmations": confirmations,
+            "status": legacy,
+            "err": fout,
+            "confirmationStatus": niveau,
+        })
+    }
+
+    fn instructiefout() -> Value {
+        json!({ "InstructionError": [1, { "Custom": 6001 }] })
+    }
+
+    fn transportfout() -> ClientResult<Value> {
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "nep: time-out").into())
+    }
+
+    fn rpc_fout(code: i64, data: RpcResponseErrorData) -> ClientResult<Value> {
+        Err(RpcError::RpcResponseError { code, message: format!("nep: fout {code}"), data }.into())
+    }
+
+    fn preflight(err: Value) -> RpcResponseErrorData {
+        let resultaat = serde_json::from_value(json!({ "err": err, "logs": ["nep-log"] }))
+            .unwrap_or_else(|e| panic!("nep-preflightresultaat: {e}"));
+        RpcResponseErrorData::SendTransactionPreflightFailure(resultaat)
+    }
+
+    fn verstuurd_ok(methode: &str) -> Option<ClientResult<Value>> {
+        (methode == "sendTransaction").then(|| Ok(json!(eigen_handtekening())))
+    }
+
+    fn onverwacht(methode: &str) -> ClientResult<Value> {
+        panic!("onverwacht verzoek {methode}")
+    }
+
+    // a. Bevestigd op finalized (de commitment van de client), zonder fout.
+    #[test]
+    fn bevestig_a_finalized_zonder_fout_geeft_eigen_handtekening() {
+        let u = draai(|m, _| {
+            verstuurd_ok(m)
+                
+                .unwrap_or_else(|| match m {
+                    "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+                    _ => onverwacht(m),
+                })
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        // Dezelfde vaste nephandtekening als in tests/unit/executeFout.ts.
+        assert_eq!(
+            eigen_handtekening(),
+            "2hxGyn4y9Mjkii76BqmxVoNYbTs3tw97bmtZRXnDoZPAw7VZTWhhk1aV11DtFgYGVibPaty4PQLHVLaKrT24NxGU"
+        );
+        assert_eq!(u.aantal("sendTransaction"), 1);
+        // Gevraagd wordt naar de eigen handtekening.
+        assert_eq!(u.verzoeken[1].0, "getSignatureStatuses");
+        assert_eq!(u.verzoeken[1].1, json!([[eigen_handtekening()]]));
+        // De preflight gebruikt de commitment van de client.
+        assert_eq!(u.verzoeken[0].1[1]["preflightCommitment"], "finalized");
+    }
+
+    // b. Transactiefout op finalized: mislukt, met de volledige handtekening.
+    #[test]
+    fn bevestig_b_transactiefout_op_finalized_geeft_mislukt_met_handtekening() {
+        let u = draai(|m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!([status("finalized", Some(instructiefout()))])),
+                _ => onverwacht(m),
+            })
+        });
+        match &u.resultaat {
+            Err(ExecuteError::TransactieMislukt(tekst)) => {
+                assert!(tekst.contains(&eigen_handtekening()), "{tekst}");
+                assert!(tekst.contains("custom program error: 0x1771"), "{tekst}");
+            }
+            andere => panic!("verwacht TransactieMislukt, kreeg {andere:?}"),
+        }
+        assert_eq!(u.aantal("sendTransaction"), 1);
+    }
+
+    // c. Preflight weigert met een transactiefout: niet verstuurd, gewone fout,
+    // geen statusopvraag.
+    #[test]
+    fn bevestig_c_preflight_weigering_geeft_rpc_error_zonder_pollen() {
+        let u = draai(|m, _| match m {
+            "sendTransaction" => rpc_fout(-32002, preflight(instructiefout())),
+            _ => onverwacht(m),
+        });
+        match &u.resultaat {
+            Err(ExecuteError::RpcError(tekst)) => assert!(tekst.contains("-32002"), "{tekst}"),
+            andere => panic!("verwacht RpcError, kreeg {andere:?}"),
+        }
+        assert_eq!(u.aantal("sendTransaction"), 1);
+        assert_eq!(u.verzoeken.len(), 1);
+    }
+
+    // c. Ook een weigering vóór doorsturen zonder preflightdata (handtekening
+    // klopt niet, -32003).
+    #[test]
+    fn bevestig_c_handtekeningweigering_geeft_rpc_error() {
+        let u = draai(|m, _| match m {
+            "sendTransaction" => rpc_fout(-32003, RpcResponseErrorData::Empty),
+            _ => onverwacht(m),
+        });
+        assert!(matches!(u.resultaat, Err(ExecuteError::RpcError(_))), "{:?}", u.resultaat);
+        assert_eq!(u.verzoeken.len(), 1);
+    }
+
+    // De volledige lijst weigercodes, en codes die er bewust niet in staan.
+    #[test]
+    fn bevestig_weigercodes_precies_deze_lijst() {
+        let weigering = [-32003, -32006, -32013, -32015, -32016, -32602];
+        for code in (-32050..=-32000).chain(-32700..=-32600).chain([-1, 0, 1, 429]) {
+            if code == -32002 {
+                continue; // eigen tests hierboven en hieronder
+            }
+            let fout = rpc_fout(code, RpcResponseErrorData::Empty).unwrap_err();
+            let geweigerd = matches!(beoordeel_verzendfout(&fout), Verzendfout::Geweigerd(_));
+            assert_eq!(geweigerd, weigering.contains(&code), "code {code}");
+        }
+    }
+
+    // BlockhashNotFound en -32005 zeggen iets over de node, niet over de
+    // transactie: altijd pollen. Met status: succes; zonder: onbekend.
+    #[test]
+    fn bevestig_blockhash_not_found_en_node_niet_gezond_gaan_pollen() {
+        let fouten: [fn() -> ClientResult<Value>; 3] = [
+            || rpc_fout(-32002, preflight(json!("BlockhashNotFound"))),
+            || rpc_fout(-32005, RpcResponseErrorData::Empty),
+            || rpc_fout(-32005, RpcResponseErrorData::NodeUnhealthy { num_slots_behind: Some(9) }),
+        ];
+        for fout in fouten {
+            for landt in [true, false] {
+                let u = draai(move |m, _| match m {
+                    "sendTransaction" => fout(),
+                    "getSignatureStatuses" if landt => lijst(json!([status("finalized", None)])),
+                    "getSignatureStatuses" => lijst(json!([null])),
+                    _ => onverwacht(m),
+                });
+                if landt {
+                    assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+                } else {
+                    assert!(u.onbekend().contains(&eigen_handtekening()));
+                }
+                assert_eq!(u.aantal("sendTransaction"), 1);
+            }
+        }
+    }
+
+    // AlreadyProcessed is geen weigering: pollen.
+    #[test]
+    fn bevestig_already_processed_gaat_pollen() {
+        let u = draai(|m, _| match m {
+            "sendTransaction" => rpc_fout(-32002, preflight(json!("AlreadyProcessed"))),
+            "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+            _ => onverwacht(m),
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.aantal("sendTransaction"), 1);
+    }
+
+    // AlreadyProcessed zonder status binnen de tijd: onbekend, niet "mislukt".
+    #[test]
+    fn bevestig_already_processed_zonder_status_is_onbekend() {
+        let u = draai(|m, _| match m {
+            "sendTransaction" => rpc_fout(-32002, preflight(json!("AlreadyProcessed"))),
+            "getSignatureStatuses" => lijst(json!([null])),
+            _ => onverwacht(m),
+        });
+        assert!(u.onbekend().contains("bij versturen: de server meldde AlreadyProcessed"), "{}", u.onbekend());
+        assert!(u.onbekend().contains(&eigen_handtekening()));
+    }
+
+    // Preflightfout zonder leesbare data, of een code die niet vóór doorsturen
+    // hoort (-32603): onbekend of de server hem doorstuurde, dus pollen.
+    #[test]
+    fn bevestig_onduidelijke_jsonrpc_fout_bij_versturen_gaat_pollen() {
+        for (code, data) in [(-32002, RpcResponseErrorData::Empty), (-32603, RpcResponseErrorData::Empty)] {
+            let fout = std::sync::Mutex::new(Some(rpc_fout(code, data)));
+            let u = draai(move |m, _| match m {
+                "sendTransaction" => fout.lock().unwrap().take().unwrap_or_else(|| onverwacht(m)),
+                "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+                _ => onverwacht(m),
+            });
+            assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()), "code {code}");
+        }
+    }
+
+    // Transportfout bij versturen, daarna wel een status: succes.
+    #[test]
+    fn bevestig_transportfout_bij_versturen_daarna_status_is_succes() {
+        let u = draai(|m, n| match m {
+            "sendTransaction" => transportfout(),
+            "getSignatureStatuses" if n < 3 => lijst(json!([null])),
+            "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+            _ => onverwacht(m),
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.aantal("sendTransaction"), 1);
+        assert_eq!(u.aantal("getSignatureStatuses"), 4);
+    }
+
+    // Transportfout bij versturen, nooit een status: onbekend na de tijdsgrens.
+    #[test]
+    fn bevestig_transportfout_bij_versturen_zonder_status_is_onbekend() {
+        let u = draai(|m, _| match m {
+            "sendTransaction" => transportfout(),
+            "getSignatureStatuses" => lijst(json!([null])),
+            _ => onverwacht(m),
+        });
+        let tekst = u.onbekend();
+        assert!(tekst.contains(&eigen_handtekening()), "{tekst}");
+        assert!(tekst.contains("geen bevestiging op Finalized binnen 200ms"), "{tekst}");
+        assert_eq!(u.aantal("sendTransaction"), 1);
+        assert!(u.duur >= TESTTIJDEN.tijdsgrens);
+    }
+
+    // Lege lijst en te lange lijst: geen paniek, geen succes; onbekend.
+    #[test]
+    fn bevestig_lege_of_te_lange_statuslijst_is_onbekend() {
+        for (waarde, aantal) in [(json!([]), 0), (json!([null, null]), 2)] {
+            let u = draai(move |m, _| {
+                verstuurd_ok(m).unwrap_or_else(|| match m {
+                    "getSignatureStatuses" => lijst(waarde.clone()),
+                    _ => onverwacht(m),
+                })
+            });
+            let tekst = u.onbekend();
+            assert!(tekst.contains(&format!("statuslijst met {aantal} elementen")), "{tekst}");
+        }
+        // Twee elementen waarvan het eerste bevestigd is: geen succes.
+        let u = draai(|m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!([status("finalized", None), null])),
+                _ => onverwacht(m),
+            })
+        });
+        u.onbekend();
+    }
+
+    // Onleesbaar statusantwoord (geen lijst): fout per ronde, uiteindelijk onbekend.
+    #[test]
+    fn bevestig_onleesbaar_statusantwoord_is_onbekend() {
+        let u = draai(|m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!({ "geen": "lijst" })),
+                _ => onverwacht(m),
+            })
+        });
+        assert!(u.onbekend().contains("statusopvraag mislukt"), "{}", u.onbekend());
+    }
+
+    // Altijd null: eindigt op de tijdsgrens, onbekend.
+    #[test]
+    fn bevestig_status_altijd_null_eindigt_op_tijdsgrens() {
+        let u = draai(|m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!([null])),
+                _ => onverwacht(m),
+            })
+        });
+        assert!(u.onbekend().contains("nog geen status"), "{}", u.onbekend());
+        assert!(u.duur >= TESTTIJDEN.tijdsgrens);
+        assert!(u.duur < Duration::from_secs(5), "{:?}", u.duur);
+        assert!(u.aantal("getSignatureStatuses") > 1);
+    }
+
+    // Op de tijdsgrens volgt nog een laatste opvraag; die telt volledig mee. Het
+    // interval is langer dan de tijdsgrens, dus er zijn precies twee opvragen.
+    const TWEE_OPVRAGEN: Bevestigtijden =
+        Bevestigtijden { interval: Duration::from_secs(30), tijdsgrens: Duration::from_millis(100) };
+
+    #[test]
+    fn bevestig_laatste_opvraag_transactiefout_is_mislukt() {
+        let u = draai_tijden(nep_transactie(EIGEN), TWEE_OPVRAGEN, |m, n| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" if n == 0 => lijst(json!([null])),
+                "getSignatureStatuses" => lijst(json!([status("finalized", Some(instructiefout()))])),
+                _ => onverwacht(m),
+            })
+        });
+        match &u.resultaat {
+            Err(ExecuteError::TransactieMislukt(tekst)) => assert!(tekst.contains(&eigen_handtekening()), "{tekst}"),
+            andere => panic!("verwacht TransactieMislukt, kreeg {andere:?}"),
+        }
+        assert_eq!(u.aantal("getSignatureStatuses"), 2);
+    }
+
+    #[test]
+    fn bevestig_laatste_opvraag_bevestigd_is_succes() {
+        let u = draai_tijden(nep_transactie(EIGEN), TWEE_OPVRAGEN, |m, n| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" if n == 0 => lijst(json!([null])),
+                "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+                _ => onverwacht(m),
+            })
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.aantal("getSignatureStatuses"), 2);
+    }
+
+    // Tussen twee opvragen zit het interval.
+    #[test]
+    fn bevestig_wacht_het_interval_tussen_opvragen() {
+        let tijden = Bevestigtijden { interval: Duration::from_millis(100), tijdsgrens: Duration::from_millis(450) };
+        let u = draai_tijden(nep_transactie(EIGEN), tijden, |m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!([null])),
+                _ => onverwacht(m),
+            })
+        });
+        u.onbekend();
+        let n = u.aantal("getSignatureStatuses");
+        assert!((2..=6).contains(&n), "{n} opvragen in {:?}", u.duur);
+    }
+
+    #[test]
+    fn bevestig_standaardtijden() {
+        assert_eq!(STANDAARD_BEVESTIGTIJDEN.interval, Duration::from_millis(500));
+        assert_eq!(STANDAARD_BEVESTIGTIJDEN.tijdsgrens, Duration::from_secs(60));
+    }
+
+    // Brontest: execute_action verstuurt alleen via verstuur_en_bevestig.
+    #[test]
+    fn execute_action_verstuurt_alleen_via_verstuur_en_bevestig() {
+        let bron = include_str!("execute.rs");
+        let begin = bron.find("\npub fn execute_action(").unwrap();
+        let functie = &bron[begin..begin + bron[begin..].find("\n}\n").unwrap()];
+        assert_eq!(functie.matches("verstuur_en_bevestig(&rpc, &transaction, STANDAARD_BEVESTIGTIJDEN)?").count(), 1);
+        for verboden in ["send_", "get_signature", "confirm_"] {
+            assert!(!functie.contains(verboden), "execute_action gebruikt {verboden}");
+        }
+        let productie = bron.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(productie.matches("send_transaction(").count(), 1);
+    }
+
+    // Een fout bij een statusopvraag breekt niet af; daarna herstelt de server.
+    #[test]
+    fn bevestig_statusfout_die_herstelt_is_succes() {
+        let u = draai(|m, n| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" if n < 2 => transportfout(),
+                "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+                _ => onverwacht(m),
+            })
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert_eq!(u.aantal("getSignatureStatuses"), 3);
+    }
+
+    // Status onder finalized (confirmed, ook met transactiefout, of met een
+    // tegenstrijdige confirmationStatus): geen succes en geen "mislukt".
+    #[test]
+    fn bevestig_status_onder_vereiste_commitment_is_onbekend() {
+        let tegenstrijdig = {
+            let mut s = status("finalized", None);
+            s["confirmationStatus"] = json!("confirmed");
+            s
+        };
+        for waarde in [
+            status("confirmed", None),
+            status("processed", None),
+            status("confirmed", Some(instructiefout())),
+            tegenstrijdig,
+        ] {
+            let u = draai(move |m, _| {
+                verstuurd_ok(m).unwrap_or_else(|| match m {
+                    "getSignatureStatuses" => lijst(json!([waarde.clone()])),
+                    _ => onverwacht(m),
+                })
+            });
+            assert!(u.onbekend().contains("laatst gezien"), "{}", u.onbekend());
+        }
+    }
+
+    // confirmationStatus ontbreekt (oudere nodes): dan beslist `confirmations`
+    // (null = finalized). Zegt confirmationStatus finalized maar confirmations
+    // niet, dan is het nog niet bevestigd.
+    #[test]
+    fn bevestig_ontbrekende_confirmation_status() {
+        let zonder = |niveau: &str| {
+            let mut s = status(niveau, None);
+            s.as_object_mut().unwrap().remove("confirmationStatus");
+            s
+        };
+        let vraag = |waarde: Value| {
+            draai(move |m, _| {
+                verstuurd_ok(m).unwrap_or_else(|| match m {
+                    "getSignatureStatuses" => lijst(json!([waarde.clone()])),
+                    _ => onverwacht(m),
+                })
+            })
+        };
+        let u = vraag(zonder("finalized"));
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        assert!(vraag(zonder("confirmed")).onbekend().contains("laatst gezien"));
+        let mut tegenstrijdig = status("confirmed", None);
+        tegenstrijdig["confirmationStatus"] = json!("finalized");
+        assert!(vraag(tegenstrijdig).onbekend().contains("laatst gezien"));
+    }
+
+    // Status en err die elkaar tegenspreken: geen succes.
+    #[test]
+    fn bevestig_tegenstrijdige_status_en_err_is_geen_succes() {
+        let mut s = status("finalized", None);
+        s["err"] = instructiefout();
+        let u = draai(move |m, _| {
+            verstuurd_ok(m).unwrap_or_else(|| match m {
+                "getSignatureStatuses" => lijst(json!([s.clone()])),
+                _ => onverwacht(m),
+            })
+        });
+        assert!(u.onbekend().contains("spreken elkaar tegen"), "{}", u.onbekend());
+    }
+
+    // De server geeft een andere handtekening terug: die wordt genegeerd; de
+    // eigen handtekening wordt gevolgd.
+    #[test]
+    fn bevestig_serverhandtekening_anders_volgt_eigen_handtekening() {
+        let andere = Signature::from([0x66; 64]).to_string();
+        let u = draai(move |m, _| match m {
+            "sendTransaction" => Ok(json!(andere)),
+            "getSignatureStatuses" => lijst(json!([status("finalized", None)])),
+            _ => onverwacht(m),
+        });
+        assert_eq!(u.resultaat.as_ref().map(|s| s.to_string()).ok(), Some(eigen_handtekening()));
+        let (_, params) = u.verzoeken.iter().find(|(m, _)| m == "getSignatureStatuses").unwrap();
+        assert_eq!(params, &json!([[eigen_handtekening()]]));
+        assert_eq!(u.aantal("sendTransaction"), 1);
+    }
+
+    // Een niet-ondertekende transactie wordt niet verstuurd.
+    #[test]
+    fn bevestig_niet_ondertekend_verstuurt_niets() {
+        let u = draai_met(nep_transactie([0; 64]), |m, _| onverwacht(m));
+        assert!(matches!(u.resultaat, Err(ExecuteError::Internal(_))), "{:?}", u.resultaat);
+        assert!(u.verzoeken.is_empty());
+    }
+
+    // De handtekening staat na serialisatie (de RPC-foutfilter) nog volledig
+    // in de melding, ook als de reden een URL met sleutel bevat. Verschillende
+    // handtekeningen, ook met nulbytes (base58 begint dan met '1').
+    #[test]
+    fn bevestig_handtekening_staat_na_serialisatie_volledig_in_melding() {
+        let lek = ["https://devnet.helius-rpc.com/?api-key=", &"ab".repeat(4), "-", &"cd".repeat(2), "-", &"ef".repeat(2),
+            "-", &"01".repeat(2), "-", &"23".repeat(6)]
+            .concat();
+        let mut bytes = [0u8; 64];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let mut nullen = [0xffu8; 64];
+        nullen[..3].fill(0);
+        for h in [EIGEN, [0x01; 64], [0xff; 64], bytes, nullen] {
+            let lek = lek.clone();
+            let u = draai_met(nep_transactie(h), move |m, _| match m {
+                "sendTransaction" => Err(std::io::Error::other(format!("error sending request for url ({lek})")).into()),
+                "getSignatureStatuses" => lijst(json!([null])),
+                _ => onverwacht(m),
+            });
+            let handtekening = Signature::from(h).to_string();
+            let fout = u.resultaat.expect_err("verwacht BevestigingOnbekend");
+            let json = serde_json::to_value(&fout).unwrap();
+            assert_eq!(json["kind"], "BevestigingOnbekend");
+            let melding = json["message"].as_str().unwrap();
+            assert!(melding.lines().any(|regel| regel == handtekening), "{melding}");
+            assert!(melding.contains("mogelijk al uitgevoerd"), "{melding}");
+            assert!(melding.contains("Kopieer eerst deze handtekening"), "{melding}");
+            assert!(melding.contains("na herstarten van de app is die weg"), "{melding}");
+            assert!(melding.contains("voordat je opnieuw goedkeurt"), "{melding}");
+            assert!(melding.contains("bij versturen: geen duidelijk antwoord"), "{melding}");
+            assert!(melding.contains("helius-rpc.com/?[verborgen]"), "{melding}");
+            assert!(!melding.contains(&"ab".repeat(4)), "sleutel in de melding: {melding}");
+            assert!(format!("{fout:?}").contains(&handtekening));
+        }
+        // Ook TransactieMislukt houdt de handtekening heel.
+        let fout = transactie_mislukt(&Signature::from(bytes), "Finalized", "nep");
+        let json = serde_json::to_value(&fout).unwrap();
+        assert_eq!(json["kind"], "TransactieMislukt");
+        assert!(json["message"].as_str().unwrap().lines().any(|r| r == Signature::from(bytes).to_string()));
+    }
+
+    // Hieronder: verstuur_en_bevestig met het echte transport (rpc_sender.rs)
+    // tegen een server op 127.0.0.1.
+    use crate::rpc_sender::{client_voor_url, loopback};
+    use std::io::Write;
+
+    fn draai_http(verstuur: String, status: String) -> (Result<Signature, ExecuteError>, Vec<String>) {
+        let server = loopback::start(move |m, _, s| {
+            let _ = s.write_all(if m == "sendTransaction" { verstuur.as_bytes() } else { status.as_bytes() });
+        });
+        let rpc = client_voor_url(server.url.clone()).unwrap();
+        // Zoals draai_tijden: een paniek of een lus zonder einde wordt een fout.
+        let (zender, ontvanger) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = zender.send(verstuur_en_bevestig(&rpc, &nep_transactie(EIGEN), TESTTIJDEN));
+        });
+        let uitslag = ontvanger
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| Err(ExecuteError::Internal(format!("paniek of geen einde: {e}"))));
+        (uitslag, server.verzoeken())
+    }
+
+    fn http_result(result: Value) -> String {
+        loopback::ok(&json!({ "jsonrpc": "2.0", "id": 0, "result": result }).to_string())
+    }
+
+    fn http_fout(fout: Value) -> String {
+        loopback::ok(&json!({ "jsonrpc": "2.0", "id": 0, "error": fout }).to_string())
+    }
+
+    fn keer_verstuurd(verzoeken: &[String]) -> usize {
+        verzoeken.iter().filter(|m| *m == "sendTransaction").count()
+    }
+
+    #[test]
+    fn http_vreemd_antwoord_bij_versturen_gaat_pollen_met_een_verzending() {
+        let mut mis = Vec::new();
+        for (naam, vreemd) in loopback::vreemde_antwoorden() {
+            let (r, v) = draai_http(vreemd, http_result(antwoord(json!([status("finalized", None)]))));
+            if r.as_ref().map(|s| s.to_string()).ok() != Some(eigen_handtekening()) || v != ["sendTransaction", "getSignatureStatuses"] {
+                mis.push(format!("{naam}: {r:?} {v:?}"));
+            }
+        }
+        assert!(mis.is_empty(), "{}", mis.join("\n"));
+    }
+
+    #[test]
+    fn http_vreemd_antwoord_bij_status_is_onbekend() {
+        let mut mis = Vec::new();
+        for (naam, vreemd) in loopback::vreemde_antwoorden() {
+            let (r, v) = draai_http(http_result(json!(eigen_handtekening())), vreemd);
+            if !matches!(r, Err(ExecuteError::BevestigingOnbekend(_))) || keer_verstuurd(&v) != 1 {
+                mis.push(format!("{naam}: {r:?} {v:?}"));
+            }
+        }
+        assert!(mis.is_empty(), "{}", mis.join("\n"));
+    }
+
+    // De echte JSON-RPC-foutvorm van Agave, door het transport heen.
+    #[test]
+    fn http_jsonrpc_fout_bij_versturen_wordt_goed_beoordeeld() {
+        let preflight = |err: Value| {
+            http_fout(json!({ "code": -32002, "message": "Transaction simulation failed", "data": { "err": err, "logs": ["nep-log"] } }))
+        };
+        let bevestigd = || http_result(antwoord(json!([status("finalized", None)])));
+        for geweigerd in [preflight(instructiefout()), http_fout(json!({ "code": -32602, "message": "nep" }))] {
+            let (r, v) = draai_http(geweigerd, bevestigd());
+            assert!(matches!(r, Err(ExecuteError::RpcError(_))), "{r:?}");
+            assert_eq!(v, ["sendTransaction"]);
+        }
+        for onbekend in [
+            preflight(json!("BlockhashNotFound")),
+            preflight(json!("AlreadyProcessed")),
+            http_fout(json!({ "code": -32002, "message": "nep" })),
+            http_fout(json!({ "code": -32005, "message": "Node is behind by 9 slots", "data": { "numSlotsBehind": 9 } })),
+            http_fout(json!({ "code": -32603, "message": "nep" })),
+        ] {
+            let (r, v) = draai_http(onbekend, bevestigd());
+            assert!(r.is_ok(), "{r:?}");
+            assert_eq!(v, ["sendTransaction", "getSignatureStatuses"]);
+        }
     }
 }

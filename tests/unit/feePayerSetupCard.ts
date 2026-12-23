@@ -1,6 +1,7 @@
 import { assert } from "chai";
 import { JSDOM } from "jsdom";
 import { showFeePayerSetupCard } from "../../desktop/src/feePayerSetupCard";
+import { showFeePayerUnlockCard } from "../../desktop/src/feePayerUnlockCard";
 
 /**
  * Huidig gedrag van de twee kaarten na de installatie in
@@ -112,7 +113,7 @@ describe("installatiekaart desktop: financieringskaart en airdrop-kaart", () => 
     assert.strictEqual(await flow, raw);
   });
 
-  it("airdrop-kaart: na 'Vraag devnet-airdrop aan' staat de signature in een echo-span, beide knoppen 'Doorgaan'", async () => {
+  it("airdrop-kaart: na 'Vraag devnet-airdrop aan' staat de signature in een echo-span, één knop 'Doorgaan'", async () => {
     const { flow } = await toFundingCard("Fee3333Payer", async () => "Sig5555abc");
     confirmBtn().click();
     await waitForCard(flow, "Airdrop aangevraagd");
@@ -121,7 +122,7 @@ describe("installatiekaart desktop: financieringskaart en airdrop-kaart", () => 
     assert.strictEqual(spans[0].textContent, "Sig5555abc");
     assert.strictEqual(headline().textContent, "Signature:Sig5555abc");
     assert.strictEqual(confirmBtn().textContent, "Doorgaan");
-    assert.strictEqual(denyBtn().textContent, "Doorgaan");
+    assert.isNull(denyBtn());
     confirmBtn().click();
     assert.strictEqual(await flow, "Fee3333Payer");
     assert.deepEqual(
@@ -130,12 +131,40 @@ describe("installatiekaart desktop: financieringskaart en airdrop-kaart", () => 
     );
   });
 
-  it("airdrop-kaart: ook 'Doorgaan' aan de weigerkant beëindigt de installatie", async () => {
-    const { flow } = await toFundingCard("Fee4444Payer", async () => "Sig6666");
+  // §209: waar beide knoppen hetzelfde deden, staat er nog één.
+  it("één knop op de aanmaakkaart en op 'Airdrop mislukt', twee op de financieringskaart", async () => {
+    const knoppen = () => Array.from(card()!.querySelectorAll("button")).map((b) => b.textContent);
+    answers = [async () => ({ pubkeyBase58: "Fee4444Payer" }), () => Promise.reject({ kind: "Io", message: "nep" })];
+    const flow = showFeePayerSetupCard();
+    await waitForCard(flow, "Eenmalige installatie");
+    assert.deepEqual(knoppen(), ["Aanmaken"]);
+    fill("password", "geheim123");
+    fill("passwordConfirm", "geheim123");
     confirmBtn().click();
-    await waitForCard(flow, "Airdrop aangevraagd");
-    denyBtn().click();
+    await waitForCard(flow, "Fee-payer aangemaakt");
+    assert.deepEqual(knoppen(), ["Ik fund zelf", "Vraag devnet-airdrop aan"]);
+    confirmBtn().click();
+    await waitForCard(flow, "Airdrop mislukt");
+    assert.deepEqual(knoppen(), ["Doorgaan"]);
+    confirmBtn().click();
     assert.strictEqual(await flow, "Fee4444Payer");
+  });
+
+  it("één knop op de ontgrendelkaart en op 'Ontgrendelen mislukt'", async () => {
+    const knoppen = () => Array.from(card()!.querySelectorAll("button")).map((b) => b.textContent);
+    answers = [() => Promise.reject({ kind: "WrongPasswordOrCorrupt" }), async () => ({ pubkeyBase58: "Fee6666Payer" })];
+    const flow = showFeePayerUnlockCard();
+    await waitForCard(flow, "Ontgrendelen");
+    assert.deepEqual(knoppen(), ["Ontgrendelen"]);
+    fill("password", "fout");
+    confirmBtn().click();
+    await waitForCard(flow, "Ontgrendelen mislukt");
+    assert.deepEqual(knoppen(), ["Opnieuw proberen"]);
+    confirmBtn().click();
+    await waitForCard(flow, "Ontgrendelen");
+    fill("password", "goed");
+    confirmBtn().click();
+    assert.strictEqual(await flow, "Fee6666Payer");
   });
 
   it("airdrop-kaart: HTML in de signature wordt tekst, geen opmaak", async () => {

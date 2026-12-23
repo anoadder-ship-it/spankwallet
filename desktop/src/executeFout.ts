@@ -24,6 +24,13 @@ export const EXECUTE_STAND_ONBEKEND_TEKST =
 export const EXECUTE_LOOPT_TEKST =
   "Er loopt al een uitvoering. Wacht op het resultaat; deze goedkeuring is niet gebruikt.";
 
+/** Sectie 209: de Execute-kaart zou anders de ontgrendelkaart wissen. */
+export const EXECUTE_FEE_PAYER_TEKST =
+  "Execute staat uit: ontgrendel eerst je fee-payer-sleuteltje, of maak het aan, op de kaart hieronder. " +
+  "Staat daar geen kaart, start de app dan opnieuw.";
+
+export const EXECUTE_KAART_OPEN_TEKST = "Er staat al een Execute-kaart open. Bevestig of weiger die eerst.";
+
 export function executeFoutRegels(err: unknown): string[] {
   const message = errorText(err);
   if (errorKind(err) === "BevestigingOnbekend") {

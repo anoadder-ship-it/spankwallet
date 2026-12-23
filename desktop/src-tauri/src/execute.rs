@@ -12,7 +12,7 @@
 
 use crate::challenge::{action_nonce_le_bytes, build_expected_challenge, read_action_nonce, SPANKWALLET_PROGRAM_ID};
 use crate::fee_payer::{fee_payer_pubkey, sign_with_fee_payer, FeePayerError, FeePayerState};
-use crate::openstaand::{gegevensmap, Grendel, Record};
+use crate::openstaand::{gegevensmap, stoppunt, Grendel, Record};
 use crate::rpc::{rpc_client, rpc_error_text};
 use crate::secp256r1::{build_secp256r1_instruction, der_signature_to_raw_low_s};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -249,6 +249,11 @@ pub fn execute_action(
     voer_uit(&gegevensmap(&app)?, input, rpc_client, betaler, STANDAARD_BEVESTIGTIJDEN)
 }
 
+// §209: 5.000 lamports per handtekening, en dat zijn er twee: die van de
+// fee-payer en die in de secp256r1-instructie. Op de lokale validator (§208)
+// ging er per betaling precies 10.000 af.
+pub(crate) const TRANSACTIEKOSTEN_LAMPORTS: u64 = 2 * 5_000;
+
 // De fee-payer, los van Tauri en Stronghold, zodat voer_uit te testen is.
 pub(crate) struct Betaler<'a> {
     pub adres: &'a dyn Fn() -> Result<String, FeePayerError>,
@@ -331,10 +336,8 @@ pub(crate) fn voer_uit(
     let fee_payer_balance = rpc
         .get_balance(&fee_payer_pubkey_parsed)
         .map_err(|e| ExecuteError::RpcError(rpc_error_text(&e)))?;
-    // 5000 lamports is de standaard basis-fee per handtekening - een grove,
-    // vroege check vóór we een dure RPC-round-trip riskeren; de daadwerkelijke
-    // fee wordt hierna nog een keer door de RPC zelf gevalideerd.
-    if fee_payer_balance < 5000 {
+    // Een grove, vroege controle; de node rekent de echte fee na.
+    if fee_payer_balance < TRANSACTIEKOSTEN_LAMPORTS {
         return Err(ExecuteError::InsufficientFeePayerBalance);
     }
 
@@ -355,13 +358,22 @@ pub(crate) fn voer_uit(
     let mut transaction = Transaction::new_unsigned(message);
     transaction.signatures = vec![Signature::from(fee_payer_signature_bytes)];
 
-    let record = Record::nieuw(&eigen_handtekening(&transaction)?, last_valid_block_height, input.action_nonce, &wallet_pubkey);
+    let record = Record::nieuw(
+        &eigen_handtekening(&transaction)?,
+        last_valid_block_height,
+        input.action_nonce,
+        &wallet_pubkey,
+        &recipient_pubkey,
+        input.amount_lamports,
+    );
     grendel.schrijf(&record)?;
     let uitkomst = verstuur_en_bevestig(&rpc, &transaction, tijden);
-    if staat_vast(&uitkomst) {
-        // Lukt het wissen niet, dan blijft Execute uit; de interface vraagt na
-        // elke uitvoering de stand opnieuw op en toont dat. De uitkomst zelf
-        // blijft de uitkomst: een geslaagde betaling mag geen fout lijken.
+    // Lukt het bewaren of wissen niet, dan blijft Execute uit; de interface vraagt
+    // na elke uitvoering de stand opnieuw op en toont dat. De uitkomst zelf
+    // blijft de uitkomst: een geslaagde betaling mag geen fout lijken.
+    if uitkomst.is_ok() {
+        let _ = grendel.rond_betaling_af(&record);
+    } else if staat_vast(&uitkomst) {
         let _ = grendel.wis();
     }
     let signature = uitkomst?;
@@ -557,6 +569,7 @@ pub(crate) fn verstuur_en_bevestig(
             Verzendfout::Onbekend(tekst) => Some(format!("geen duidelijk antwoord: {tekst}")),
         },
     };
+    stoppunt("verstuurd");
     let onbekend = |reden: String| {
         let reden = match &verzendnotitie {
             Some(notitie) => format!("{reden}; bij versturen: {notitie}"),

@@ -115,6 +115,21 @@ button {
   }
 }
 
+/* Een knop die niets doet, ziet er ook zo uit; ook met de muis erop of
+   ingedrukt, en in het donkere thema (daarom na het blok hierboven). */
+button:disabled,
+button:disabled:hover,
+button:disabled:active {
+  cursor: not-allowed;
+  opacity: 0.45;
+  border: 1px dashed currentColor;
+  box-shadow: none;
+}
+
+#laatste-gegevens dd {
+  word-break: break-all;
+}
+
 /* ---------------------------------------------------------------------
    Bevestigingskaart-styling - 1:1 overgenomen van client/src/style.css
    (dezelfde .preview-*-classes die confirmationCard.ts hier ook gebruikt).

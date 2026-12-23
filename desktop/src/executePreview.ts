@@ -22,16 +22,14 @@ const LAMPORTS_PER_SOL = 1_000_000_000n;
  * execute-specifieke velden/validatie/headline. Gedrag bewust ONGEWIJZIGD
  * t.o.v. fase 0 (mechanische refactor).
  *
+ * Sectie 209: bedrag en ontvanger beginnen leeg. Een vooraf ingevuld bedrag
+ * naar de eigen wallet is met één klik te bevestigen zonder te kiezen.
+ *
  * Bewust NIET meegenomen (zie het ontwerpvoorstel): risicoklassen,
  * geschiedenis-check, identiconbeeld - dat is fase 1 voor de OVERIGE
  * instructies (execute zelf blijft MIDDEN-frictie, gelijk aan fase 0).
  */
-export async function showExecutePreview(
-  defaultRecipient: PublicKey,
-  defaultAmountLamports: bigint
-): Promise<ExecutePreviewChoice | null> {
-  const defaultSol = (Number(defaultAmountLamports) / Number(LAMPORTS_PER_SOL)).toString();
-
+export async function showExecutePreview(): Promise<ExecutePreviewChoice | null> {
   const result = await showConfirmationCard({
     eyebrow: "Voorstel om te ondertekenen",
     headline: (v) => `
@@ -39,10 +37,12 @@ export async function showExecutePreview(
       naar <span class="preview-recipient-echo">${escapeHtml(v.recipient.trim() || "(geen adres ingevuld)")}</span>
     `,
     fields: [
-      { id: "amount", label: "Bedrag (SOL)", defaultValue: defaultSol },
-      { id: "recipient", label: "Ontvanger (adres)", defaultValue: defaultRecipient.toBase58() },
+      { id: "amount", label: "Bedrag (SOL)", defaultValue: "" },
+      { id: "recipient", label: "Ontvanger (adres)", defaultValue: "" },
     ],
     validate: (raw) => {
+      if (!raw.amount.trim()) return { error: "Vul een bedrag in." };
+      if (!raw.recipient.trim()) return { error: "Vul het adres van de ontvanger in." };
       let recipient: PublicKey;
       try {
         recipient = new PublicKey(raw.recipient.trim());

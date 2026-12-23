@@ -70,6 +70,9 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
     delete require.cache[pad];
     require(pad);
     w.dispatchEvent(new w.Event("DOMContentLoaded"));
+    await rust();
+    el<HTMLInputElement>("preview-input-password").value = "geheim";
+    knop("preview-confirm-btn").click();
     if (registreer) knop("register-passkey-btn").click();
     await rust();
     el<HTMLInputElement>("wallet-pda-input").value = "11111111111111111111111111111111";
@@ -77,6 +80,8 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
   const voerUit = async () => {
     knop("execute-btn").click();
     await rust();
+    el<HTMLInputElement>("preview-input-amount").value = "0,001";
+    el<HTMLInputElement>("preview-input-recipient").value = "11111111111111111111111111111111";
     knop("preview-confirm-btn").click();
     await rust();
   };
@@ -93,7 +98,9 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
     aanroepen = [];
     stand = GEEN;
     antwoorden = {
-      fee_payer_exists: () => new Promise(() => {}),
+      fee_payer_exists: () => true,
+      unlock_fee_payer: () => ({ pubkeyBase58: "NepBetaler" }),
+      laatste_betaling: () => GEEN,
       register_passkey: () => ({ compressedPublicKeyB64url: "AgIC", credentialIdB64url: "AAAA" }),
       prepare_execute_challenge: () => ({ challengeB64url: "AAAA", actionNonce: 1 }),
       sign_with_passkey: () => ({ clientDataJsonB64url: "AA", authenticatorDataB64url: "AA", signatureDerB64url: "AA" }),

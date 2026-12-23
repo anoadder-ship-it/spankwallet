@@ -10,6 +10,7 @@ fn main() {
             "openstaande_transactie",
             "controleer_openstaande_transactie",
             "geef_openstaande_transactie_vrij",
+            "laatste_betaling",
             "register_passkey",
             "sign_with_passkey",
         ])),

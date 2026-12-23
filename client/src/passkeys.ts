@@ -73,6 +73,13 @@ export async function readPasskeysAccount(
   return { ownerPasskeyRevoked, count, additionalPasskeys };
 }
 
+/** Staat deze sleutel tussen de geregistreerde extra sleutels, op welke plek dan ook? */
+export function hasAdditionalPasskey(passkeys: ParsedPasskeysAccount, passkey: Uint8Array): boolean {
+  return passkeys.additionalPasskeys.some(
+    (known) => known.length === passkey.length && known.every((byte, i) => byte === passkey[i])
+  );
+}
+
 export interface AddPasskeyResult {
   transaction: Transaction;
   passkeysPda: PublicKey;

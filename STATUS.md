@@ -21343,3 +21343,126 @@ secp256r1-instructie. Geen andere fout gevonden.
 
 **Stand.** Niet gecommit. In de werkboom: `desktop/src-tauri/src/execute.rs`, `desktop/src-tauri/testdata/execute_browser_client.json`
 (nieuw) en deze sectie. Na een onafhankelijke beoordeling commit Michel zelf.
+
+### Aanvulling: proef op de lokale validator en uitslag op devnet (2026-12-23)
+
+De kop en "Niet bewezen" hierboven zijn van vóór deze proeven. Fout en herstel zijn daarna allebei uitgevoerd.
+
+**Lokale validator** (Agave 4.1.2, 127.0.0.1). Een kopie van de Rust-code draaide `prepare_execute_challenge` en `voer_uit` echt,
+met een passkey in software en een lokale RPC-URL. Niet de hele app: geen venster, geen Stronghold, geen hardware-sleutel.
+
+| code | poging | uitslag |
+|---|---|---|
+| hersteld | 0,002 SOL, twee keer | geslaagd; ontvanger +2.000.000, `action_nonce` +1, fee-payer −10.000 lamports per keer |
+| hersteld | meer dan de vault heeft | geweigerd, `0x1780` (`ExecuteTransferOverflow`); niets veranderd |
+| oud (`4700bf4`) | 0,002 SOL | geweigerd, `0xbbd` (`AccountNotEnoughKeys`); niets veranderd |
+
+De oude fout kostte dus inderdaad geen geld: de node weigerde al bij de simulatie.
+
+**Devnet, in de echte app met hardware-sleutel** (gedaan en gemeld door Michel; in ronde B-prime-6 niet opnieuw op de keten nagekeken):
+
+- Drie betalingen geslaagd:
+  `5Me6QStStZBHaRccg1dzJaaZJvgcLNXw8MCvzwpUtbE29xTWtBKF3vaCmfRU7B6eSf8RzWP3uekbzCjNC5zww4p4`, `5vgC4oZ5…` en
+  `5ALx2xM2BGB66gb6mQN9pCpGUFZS62p1RQyte8v7nw6TNzciKCtZUNKo3bAVt6z64jjqbxRNutj23FruQgPrznbF`.
+- Een te hoog bedrag: geweigerd met `0x1780`, geen paneel.
+- App hard gestopt tijdens een betaling (`8SwpEMNw…`): na de herstart stond het paneel er, de statuscontrole gaf "Niet
+  uitgevoerd", en die handtekening staat niet op de keten. De blokkade uit §207 werkt dus ook in de echte app.
+- **Gebrek gevonden:** gestopt vlak ná de bevestiging (`5vgC4oZ5…`) toonde de app na de herstart niets. Zie §209.
+
+## 209. Ronde B-prime-6: de laatste bevestigde betaling blijft zichtbaar na een crash (2026-12-23)
+
+**Samenvatting.** Stopte de app vlak na een bevestigde betaling, dan was het openstaande record al gewist en stond er na de
+herstart niets. De gebruiker kon denken dat er niet betaald was en dubbel betalen. Nu zet Rust de betaling eerst duurzaam op
+schijf en wist daarna pas het record. Verder: Execute wacht op de fee-payer, de Execute-kaart begint leeg, de
+kostendrempel klopt, en stap 12 van de testclient geeft geen onterechte fout meer.
+
+Lokale sessie (Claude) op branch `tekstronde-2026-11`, vanaf HEAD `0ac121f`. Alleen nepgegevens en tijdelijke mappen; de echte
+app en de echte datamap zijn niet aangeraakt.
+
+### A. Laatste bevestigde betaling (`openstaand.rs`, `execute.rs`, `laatsteBetaling.ts`)
+
+**Invariant:** na een crash op elk moment na het versturen toont de herstarte app voor een betaling die geslaagd kan zijn het
+openstaande record of de laatste bevestigde betaling, nooit geen van beide. (Geeft de gebruiker het record zelf vrij, dan geldt
+dat niet meer; daar waarschuwt het paneel voor.)
+
+- Uitvoering en statuscontrole gebruiken dezelfde functie, `rond_betaling_af`, met de grendel in handen: `laatste-betaling.json`
+  schrijven (tijdelijk bestand, rechten 600, fsync, hernoemen, fsync van de map), en pas als dat gelukt is het record wissen.
+- Lukt schrijven of wissen niet, dan blijft Execute uit en blijft de uitslag "geslaagd". Ook de statuscontrole gaf bij een
+  bevestigde betaling een fout als het wissen mislukte; dat is nu "bevestigd" met een toelichting.
+- Mislukt, Niet uitgevoerd, Onbekend en handmatig vrijgeven laten de vorige laatste betaling staan.
+- Het record is nu versie 2, met ontvanger en bedrag. Versie 1 blijft leesbaar en blokkeert. Wordt zo'n oude betaling
+  bevestigd, dan staat er bij ontvanger en bedrag "niet bewaard". Een oudere app leest versie 2 als onleesbaar en blokkeert.
+- De interface toont het blok bij het starten, dus al vóór het ontgrendelen, en na elke uitvoering, statuscontrole en vrijgave.
+  De datum is het moment van versturen. Een onleesbaar bestand wordt gemeld en blokkeert niet; de volgende betaling vervangt het.
+
+| app stopt | record | laatste betaling |
+|---|---|---|
+| na het versturen | staat er | de vorige |
+| na de bevestiging | staat er | de vorige |
+| tijdelijk bestand geschreven, nog niet hernoemd | staat er | de vorige |
+| na het schrijven van de laatste betaling | staat er | deze |
+| na het wissen van het record | weg | deze |
+
+De test start voor elke rij een eigen proces dat op dat punt in de code echt stopt, bij de uitvoering en (vanaf de bevestiging)
+bij de statuscontrole. Daarna wordt de map gelezen zoals bij een herstart. De stoppunten bestaan alleen in de testbouw.
+
+### B tot en met E
+
+- **B. Kaarten en knoppen.** Alle kaarten delen één plek in de pagina. De Execute-kaart wiste zo de ontgrendelkaart, en
+  ontgrendelen kon dan pas na een herstart. Nu weigert Execute tot de fee-payer klaar is, en zolang er al een Execute-kaart open
+  staat. Een uitgeschakelde knop is zichtbaar anders. Kaarten waarvan beide knoppen hetzelfde deden, hebben er nog één; de
+  financieringskaart houdt er twee.
+- **C. Kosten.** De drempel is 10.000 lamports: twee handtekeningen (fee-payer en secp256r1) van 5.000. Dat was 5.000.
+- **D. Execute-kaart.** Bedrag en ontvanger beginnen leeg (was 0,001 SOL naar de eigen wallet). Leeg geeft een eigen melding.
+- **E. Testclient.** Stap 12 eiste precies één extra passkey. Nu slaagt hij als de nieuwe sleutel tussen de extra sleutels staat.
+
+### Gevonden, niet gebouwd: de rent-regel geldt ook voor de fee-payer
+
+De drempel van 10.000 is nodig, maar niet genoeg. De node weigert ook als er na de kosten meer dan 0 en minder dan het
+rent-vrije minimum overblijft (`validate_fee_payer` in Agave 4.1.2, `svm/src/account_loader.rs`). Gemeten op een lokale validator,
+met een transactie van 10.000 lamports en een minimum van 890.880:
+
+| saldo fee-payer | uitslag |
+|---|---|
+| 890.880 | geweigerd, `InsufficientFundsForRent` |
+| 900.879 | geweigerd, `InsufficientFundsForRent` |
+| 900.880 | geslaagd |
+
+In de praktijk is dus 900.880 lamports nodig. Met minder komt de app langs haar eigen controle en weigert de node bij de
+simulatie: er gaat geen geld verloren, maar de melding is een technische RPC-fout. Het minimum kan per netwerk verschillen, dus
+een vaste waarde in de app ligt niet voor de hand.
+
+### Tests en mutaties
+
+De code en de tests zijn samen geschreven; het rood-bewijs is geleverd met mutaties, in wegwerpkopieën buiten de repo. 30
+Rust-mutaties en 34 in de interface en de testclient: alle rood, de ongewijzigde kopie groen. In `executeWacht.ts` zijn twee
+tests met twee open Execute-kaarten vervangen, omdat dat niet meer kan; de controle na het sluiten van een kaart wordt nu getest met
+een statuscontrole die intussen loopt of de stand verandert.
+
+| controle | uitkomst |
+|---|---|
+| `cargo test --locked --offline` | 129 geslaagd (was 119), gedraaid in twee delen: 128 en 1 |
+| `cargo check` | geen waarschuwingen |
+| `cargo clippy --all-targets` | alleen de 2 bekende in `fee_payer.rs` |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `tsc --noEmit` in `desktop/` en `client/` | 0 fouten |
+| `npm run test:unit` | 441 geslaagd (was 420) |
+
+`Cargo.toml`, `Cargo.lock` en `programs/` zijn ongewijzigd.
+
+### Niet bewezen, en open punten
+
+- De echte app is in deze ronde niet gedraaid. Het blok, de knoppen en de volgorde van de kaarten zijn alleen in jsdom getest, en het
+  nieuwe commando alleen op aanmelding in `lib.rs`, `build.rs` en `default.json`.
+- Stroomuitval is niet nagebootst; de volgorde van fsync en hernoemen is alleen in de bron gecontroleerd. Op Windows is de fsync van
+  de map niet afgedekt (§207).
+- Alleen de laatste betaling wordt bewaard, voor de hele app en niet per wallet.
+- Stap 12 van de testclient is niet in een browser gedraaid; getest zijn de vergelijking en dat stap 12 die gebruikt.
+- De passkey gaat bij een herstart nog verloren; dat viel buiten deze ronde.
+
+**Stand.** Niet gecommit. In de werkboom: onder `desktop/src-tauri/` `build.rs`, `capabilities/default.json`, `src/openstaand.rs`,
+`src/execute.rs` en `src/lib.rs`; onder `desktop/` `index.html`, `src/main.ts`, `src/laatsteBetaling.ts` (nieuw),
+`src/confirmationCard.ts`, `src/executeFout.ts`, `src/executePreview.ts`, `src/feePayerSetupCard.ts`, `src/feePayerUnlockCard.ts`
+en `src/styles.css`; onder `client/src/` `main.ts` en `passkeys.ts`; onder `tests/unit/` `executeWacht.ts`, `feePayerSetupCard.ts`,
+`openstaandeTransactie.ts` en `laatsteBetaling.ts` (nieuw); en deze sectie met de aanvulling in §208. Na een onafhankelijke
+beoordeling commit Michel zelf.

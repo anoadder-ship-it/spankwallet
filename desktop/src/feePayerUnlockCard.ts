@@ -40,10 +40,11 @@ export async function showFeePayerUnlockCard(): Promise<string> {
         return { values: { password: raw.password } };
       },
       confirmLabel: "Ontgrendelen",
-      denyLabel: "Ontgrendelen",
+      singleButton: true,
     });
 
-    if (!result) continue;
+    // Er is geen weigerknop: null betekent dat er geen plek voor de kaart is.
+    if (!result) throw new Error("Geen #preview-root in de pagina.");
 
     try {
       const info = await invoke<FeePayerInfo>("unlock_fee_payer", { password: result.password });
@@ -63,7 +64,7 @@ export async function showFeePayerUnlockCard(): Promise<string> {
         fields: [],
         validate: () => ({ values: {} }),
         confirmLabel: "Opnieuw proberen",
-        denyLabel: "Opnieuw proberen",
+        singleButton: true,
       });
     }
   }

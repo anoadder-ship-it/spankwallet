@@ -25,6 +25,7 @@ pub fn run() {
             openstaand::openstaande_transactie,
             openstaand::controleer_openstaande_transactie,
             openstaand::geef_openstaande_transactie_vrij,
+            openstaand::laatste_betaling,
             passkey_ctap::register_passkey,
             passkey_ctap::sign_with_passkey,
         ])

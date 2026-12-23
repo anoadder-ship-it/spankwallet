@@ -5,7 +5,9 @@ import { runExecuteAction } from "./executeAction";
 import { showFeePayerSetupCard } from "./feePayerSetupCard";
 import { showFeePayerUnlockCard } from "./feePayerUnlockCard";
 import {
+  EXECUTE_FEE_PAYER_TEKST,
   EXECUTE_GEBLOKKEERD_TEKST,
+  EXECUTE_KAART_OPEN_TEKST,
   EXECUTE_LOOPT_TEKST,
   EXECUTE_STAND_ONBEKEND_TEKST,
   executeFoutRegels,
@@ -18,6 +20,7 @@ import {
   toonOpenstaand,
   type OpenstaandInfo,
 } from "./openstaandeTransactie";
+import { haalLaatsteBetalingOp, toonLaatsteBetaling } from "./laatsteBetaling";
 import { PublicKey } from "@solana/web3.js";
 
 const RP_ID = window.location.hostname || "localhost";
@@ -31,12 +34,19 @@ let openstaand: OpenstaandInfo = NOG_NIET_OPGEVRAAGD;
 // §206: er loopt nooit meer dan één uitvoering. §207: ook geen statuscontrole
 // of vrijgave tegelijk.
 let executeLoopt = false;
+// §209: alle kaarten delen één plek in de pagina, dus een nieuwe kaart wist de
+// vorige. Daarom pas Execute als de kaarten van de fee-payer klaar zijn, en
+// nooit twee Execute-kaarten.
+let feePayerKlaar = false;
+let executeKaartOpen = false;
 
 // Waarom Execute nu niet mag, of null als het mag.
 function executeWeigering(): string | null {
   if (executeLoopt) return EXECUTE_LOOPT_TEKST;
+  if (executeKaartOpen) return EXECUTE_KAART_OPEN_TEKST;
   if (openstaand.soort === "onbekend") return EXECUTE_STAND_ONBEKEND_TEKST;
   if (openstaand.soort !== "geen") return EXECUTE_GEBLOKKEERD_TEKST;
+  if (!feePayerKlaar) return EXECUTE_FEE_PAYER_TEKST;
   return null;
 }
 
@@ -48,8 +58,18 @@ function werkExecuteKnopBij(): void {
   }
 }
 
-// Haalt de stand bij Rust op en werkt paneel en knoppen bij. Gooit niet.
+// Alleen tonen. Een laat antwoord van een eerdere vraag telt niet meer.
+let laatsteVraag = 0;
+async function ververLaatsteBetaling(): Promise<void> {
+  const vraag = ++laatsteVraag;
+  const info = await haalLaatsteBetalingOp();
+  if (vraag === laatsteVraag) toonLaatsteBetaling(info);
+}
+
+// Haalt de stand bij Rust op en werkt paneel en knoppen bij. Gooit niet. Op de
+// laatste betaling wordt niet gewacht: die mag Execute niet ophouden.
 async function ververs(): Promise<void> {
+  void ververLaatsteBetaling();
   openstaand = await haalOpenstaandOp();
   toonOpenstaand(openstaand);
   werkExecuteKnopBij();
@@ -87,6 +107,8 @@ async function bootstrapFeePayer(): Promise<void> {
     const pubkey = await showFeePayerSetupCard();
     log("Fee-payer aangemaakt: " + pubkey);
   }
+  feePayerKlaar = true;
+  werkExecuteKnopBij();
 }
 
 async function registerPasskey(): Promise<void> {
@@ -138,16 +160,20 @@ async function runExecute(): Promise<void> {
     log("Vul eerst het wallet-PDA-adres in.");
     return;
   }
-  let walletPubkey: PublicKey;
   try {
-    walletPubkey = new PublicKey(walletPda);
+    new PublicKey(walletPda);
   } catch {
     log("Ongeldig wallet-PDA-adres.");
     return;
   }
 
   log("Stap 2: execute-bevestigingskaart tonen...");
-  const choice = await showExecutePreview(walletPubkey, 1_000_000n);
+  executeKaartOpen = true;
+  werkExecuteKnopBij();
+  const choice = await showExecutePreview().finally(() => {
+    executeKaartOpen = false;
+    werkExecuteKnopBij();
+  });
   if (!choice) {
     log("Geweigerd in de bevestigingskaart - execute_action NIET aangeroepen.");
     return;
@@ -162,8 +188,8 @@ async function runExecute(): Promise<void> {
     log("Geannuleerd - geen PIN ingevoerd.");
     return;
   }
-  // Opnieuw controleren: de kaart kan al open hebben gestaan toen een andere
-  // uitvoering begon of onbekend eindigde. Tussen deze controle en
+  // Opnieuw controleren: terwijl de kaart open stond, kan een statuscontrole
+  // begonnen zijn of de stand veranderd. Tussen deze controle en
   // runExecuteAction staat bewust geen await.
   const weigeringNu = executeWeigering();
   if (weigeringNu) {

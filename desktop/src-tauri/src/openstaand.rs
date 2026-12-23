@@ -13,6 +13,10 @@
 // app (bij_start). Verdwijnt de map daarna, dan is ook een record weg, en mag een
 // lege nieuwe map niet als "geen record" tellen. De map zelf kan leeg terugkomen
 // (WebKit bewaart er ook gegevens); het grendelbestand niet.
+//
+// §209: bij een bevestigde betaling komt eerst de laatste betaling op schijf en
+// verdwijnt daarna pas het record. Stopt de app ergens daartussen, dan staat er
+// dus altijd minstens een van beide.
 use crate::challenge::{read_action_nonce, SPANKWALLET_PROGRAM_ID};
 use crate::execute::{lees_account_vanaf, vraag_status, ExecuteError, Statusronde};
 use crate::rpc::{rpc_client, rpc_error_text};
@@ -29,7 +33,13 @@ use tauri::{AppHandle, Manager};
 const RECORDBESTAND: &str = "openstaande-transactie.json";
 const TIJDELIJK_BESTAND: &str = "openstaande-transactie.json.tmp";
 const GRENDELBESTAND: &str = "openstaande-transactie.lock";
-const RECORDVERSIE: u32 = 1;
+const BETALINGBESTAND: &str = "laatste-betaling.json";
+const TIJDELIJK_BETALINGBESTAND: &str = "laatste-betaling.json.tmp";
+// Versie 1 (§207) had geen ontvanger en bedrag. Zo'n record kan er bij het
+// bijwerken van de app nog staan en moet dan gewoon blijven blokkeren.
+const RECORDVERSIE_ZONDER_BETALING: u32 = 1;
+const RECORDVERSIE: u32 = 2;
+const BETALINGVERSIE: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 4096;
 // Over te typen bij een onleesbaar record (dan is er geen handtekening).
 const VRIJGAVETEKST: &str = "VRIJGEVEN";
@@ -43,6 +53,11 @@ pub(crate) struct Record {
     last_valid_block_height: u64,
     action_nonce: u64,
     wallet: String,
+    // Samen aanwezig (versie 2) of samen afwezig (versie 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ontvanger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bedrag_lamports: Option<u64>,
     // Seconden sinds 1970, alleen om te tonen.
     tijdstip: u64,
     // Hash over de andere velden: een beschadigd getal is geldige JSON, en een
@@ -51,13 +66,22 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    pub(crate) fn nieuw(handtekening: &Signature, last_valid_block_height: u64, action_nonce: u64, wallet: &Pubkey) -> Self {
+    pub(crate) fn nieuw(
+        handtekening: &Signature,
+        last_valid_block_height: u64,
+        action_nonce: u64,
+        wallet: &Pubkey,
+        ontvanger: &Pubkey,
+        bedrag_lamports: u64,
+    ) -> Self {
         let mut record = Record {
             versie: RECORDVERSIE,
             handtekening: handtekening.to_string(),
             last_valid_block_height,
             action_nonce,
             wallet: wallet.to_string(),
+            ontvanger: Some(ontvanger.to_string()),
+            bedrag_lamports: Some(bedrag_lamports),
             tijdstip: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             controle: String::new(),
         };
@@ -66,14 +90,33 @@ impl Record {
     }
 
     fn bereken_controle(&self) -> String {
-        let Record { versie, handtekening, last_valid_block_height, action_nonce, wallet, tijdstip, controle: _ } = self;
-        hashv(&[format!("{versie}|{handtekening}|{last_valid_block_height}|{action_nonce}|{wallet}|{tijdstip}").as_bytes()]).to_string()
+        let Record {
+            versie,
+            handtekening,
+            last_valid_block_height,
+            action_nonce,
+            wallet,
+            ontvanger,
+            bedrag_lamports,
+            tijdstip,
+            controle: _,
+        } = self;
+        let mut tekst = format!("{versie}|{handtekening}|{last_valid_block_height}|{action_nonce}|{wallet}|{tijdstip}");
+        // Zonder deze velden is de tekst precies die van versie 1.
+        if let (Some(ontvanger), Some(bedrag)) = (ontvanger, bedrag_lamports) {
+            tekst.push_str(&format!("|{ontvanger}|{bedrag}"));
+        }
+        hashv(&[tekst.as_bytes()]).to_string()
     }
 
     fn ontleed(bytes: &[u8]) -> Result<Self, String> {
         let record: Record = serde_json::from_slice(bytes).map_err(|e| format!("geen geldig record: {e}"))?;
-        if record.versie != RECORDVERSIE {
-            return Err(format!("onbekende versie {}", record.versie));
+        match (record.versie, &record.ontvanger, record.bedrag_lamports) {
+            (RECORDVERSIE_ZONDER_BETALING, None, None) | (RECORDVERSIE, Some(_), Some(_)) => {}
+            (RECORDVERSIE_ZONDER_BETALING | RECORDVERSIE, ..) => {
+                return Err("ontvanger en bedrag passen niet bij de versie".to_string());
+            }
+            (versie, ..) => return Err(format!("onbekende versie {versie}")),
         }
         if record.controle != record.bereken_controle() {
             return Err("controlegetal klopt niet".to_string());
@@ -85,7 +128,57 @@ impl Record {
     fn sleutels(&self) -> Result<(Signature, Pubkey), String> {
         let handtekening = Signature::from_str(&self.handtekening).map_err(|_| "handtekening niet te lezen".to_string())?;
         let wallet = Pubkey::from_str(&self.wallet).map_err(|_| "wallet niet te lezen".to_string())?;
+        if let Some(ontvanger) = &self.ontvanger {
+            Pubkey::from_str(ontvanger).map_err(|_| "ontvanger niet te lezen".to_string())?;
+        }
         Ok((handtekening, wallet))
+    }
+}
+
+// §209: de laatste bevestigde betaling, alleen om te tonen; blokkeert nooit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Betaling {
+    versie: u32,
+    handtekening: String,
+    wallet: String,
+    // Leeg (null) als het record nog van versie 1 was.
+    ontvanger: Option<String>,
+    bedrag_lamports: Option<u64>,
+    // Het tijdstip van versturen, uit het record.
+    tijdstip: u64,
+    controle: String,
+}
+
+impl Betaling {
+    fn uit(record: &Record) -> Self {
+        let mut betaling = Betaling {
+            versie: BETALINGVERSIE,
+            handtekening: record.handtekening.clone(),
+            wallet: record.wallet.clone(),
+            ontvanger: record.ontvanger.clone(),
+            bedrag_lamports: record.bedrag_lamports,
+            tijdstip: record.tijdstip,
+            controle: String::new(),
+        };
+        betaling.controle = betaling.bereken_controle();
+        betaling
+    }
+
+    fn bereken_controle(&self) -> String {
+        let Betaling { versie, handtekening, wallet, ontvanger, bedrag_lamports, tijdstip, controle: _ } = self;
+        hashv(&[format!("{versie}|{handtekening}|{wallet}|{ontvanger:?}|{bedrag_lamports:?}|{tijdstip}").as_bytes()]).to_string()
+    }
+
+    fn ontleed(bytes: &[u8]) -> Result<Self, String> {
+        let betaling: Betaling = serde_json::from_slice(bytes).map_err(|e| format!("geen geldige betaling: {e}"))?;
+        if betaling.versie != BETALINGVERSIE {
+            return Err(format!("onbekende versie {}", betaling.versie));
+        }
+        if betaling.controle != betaling.bereken_controle() {
+            return Err("controlegetal klopt niet".to_string());
+        }
+        Ok(betaling)
     }
 }
 
@@ -97,19 +190,24 @@ pub(crate) enum Stand {
     Onleesbaar(String),
 }
 
-// Alleen "bestaat niet" telt als geen record; elke andere fout blokkeert.
-pub(crate) fn lees(map: &Path) -> Stand {
-    let pad = map.join(RECORDBESTAND);
-    let inhoud = match fs::symlink_metadata(&pad) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Stand::Geen,
+// None: het bestand bestaat niet. Elke andere fout is een reden met het pad.
+fn lees_bestand<T>(pad: &Path, ontleed: impl FnOnce(&[u8]) -> Result<T, String>) -> Result<Option<T>, String> {
+    let inhoud = match fs::symlink_metadata(pad) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => Err(e.to_string()),
         Ok(info) if !info.is_file() => Err("geen gewoon bestand".to_string()),
         Ok(info) if info.len() > MAX_RECORD_BYTES => Err("te groot".to_string()),
-        Ok(_) => fs::read(&pad).map_err(|e| e.to_string()),
+        Ok(_) => fs::read(pad).map_err(|e| e.to_string()),
     };
-    match inhoud.and_then(|bytes| Record::ontleed(&bytes)) {
-        Ok(record) => Stand::Openstaand(record),
-        Err(reden) => Stand::Onleesbaar(format!("{}: {reden}", pad.display())),
+    inhoud.and_then(|bytes| ontleed(&bytes)).map(Some).map_err(|reden| format!("{}: {reden}", pad.display()))
+}
+
+// Alleen "bestaat niet" telt als geen record; elke andere fout blokkeert.
+pub(crate) fn lees(map: &Path) -> Stand {
+    match lees_bestand(&map.join(RECORDBESTAND), Record::ontleed) {
+        Ok(None) => Stand::Geen,
+        Ok(Some(record)) => Stand::Openstaand(record),
+        Err(reden) => Stand::Onleesbaar(reden),
     }
 }
 
@@ -228,25 +326,41 @@ impl Grendel {
     // blokkeert het, en geeft de statuscontrole later uitsluitsel.
     pub(crate) fn schrijf(&self, record: &Record) -> Result<(), ExecuteError> {
         self.weiger_bij_record()?;
-        self.schrijf_bestand(record).map_err(|e| {
+        self.schrijf_bestand(TIJDELIJK_BESTAND, RECORDBESTAND, record).map_err(|e| {
             let _ = fs::remove_file(self.map.join(TIJDELIJK_BESTAND));
             let _ = self.wis();
             opslagfout("Niet verstuurd: de transactie kon niet eerst op schijf worden vastgelegd", &e)
         })
     }
 
-    fn schrijf_bestand(&self, record: &Record) -> io::Result<()> {
-        let tijdelijk = self.map.join(TIJDELIJK_BESTAND);
-        // Restant van een crash vóór het hernoemen: toen is niets verstuurd.
+    // Bevestigd: eerst de laatste betaling duurzaam op schijf, dan pas het
+    // record weg. Bij een fout blijft het record staan en blokkeert het. Die
+    // fout is geen mislukte betaling; de aanroeper mag dat ook niet melden.
+    pub(crate) fn rond_betaling_af(&self, record: &Record) -> Result<(), String> {
+        stoppunt("bevestigd");
+        self.schrijf_bestand(TIJDELIJK_BETALINGBESTAND, BETALINGBESTAND, &Betaling::uit(record)).map_err(|e| {
+            let _ = fs::remove_file(self.map.join(TIJDELIJK_BETALINGBESTAND));
+            format!("De laatste betaling is niet op schijf te zetten: {e}")
+        })?;
+        stoppunt("bewaard");
+        self.wis().map_err(|e| format!("Het record is niet te wissen: {e}"))?;
+        stoppunt("gewist");
+        Ok(())
+    }
+
+    fn schrijf_bestand(&self, tijdelijk: &str, definitief: &str, inhoud: &impl Serialize) -> io::Result<()> {
+        let tijdelijk = self.map.join(tijdelijk);
+        // Restant van een crash vóór het hernoemen: dat telt nergens als record.
         match fs::remove_file(&tijdelijk) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
         let mut bestand = alleen_eigenaar(OpenOptions::new().write(true).create_new(true)).open(&tijdelijk)?;
-        bestand.write_all(&serde_json::to_vec(record)?)?;
+        bestand.write_all(&serde_json::to_vec(inhoud)?)?;
         bestand.sync_all()?;
         drop(bestand);
-        fs::rename(&tijdelijk, self.map.join(RECORDBESTAND))?;
+        stoppunt(definitief);
+        fs::rename(&tijdelijk, self.map.join(definitief))?;
         synchroniseer_map(&self.map)
     }
 
@@ -261,6 +375,13 @@ impl Grendel {
         Ok(())
     }
 }
+
+// Alleen in de tests: stopt het proces hier meteen, zoals bij een crash. In de
+// app zelf doet dit niets.
+#[cfg(not(test))]
+pub(crate) fn stoppunt(_plek: &str) {}
+#[cfg(test)]
+pub(crate) use tests::stoppunt;
 
 pub(crate) fn gegevensmap(app: &AppHandle) -> Result<PathBuf, ExecuteError> {
     // Zelfde map als het fee-payer-snapshot (fee_payer.rs).
@@ -287,6 +408,43 @@ fn info(map: &Path) -> Result<OpenstaandInfo, ExecuteError> {
 #[tauri::command]
 pub fn openstaande_transactie(app: AppHandle) -> Result<OpenstaandInfo, ExecuteError> {
     info(&gegevensmap(&app)?)
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(tag = "soort", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LaatsteBetalingInfo {
+    Geen,
+    Betaling {
+        handtekening: String,
+        wallet: String,
+        ontvanger: Option<String>,
+        // Als tekst: JavaScript rondt grote getallen af.
+        bedrag_lamports: Option<String>,
+        tijdstip: u64,
+    },
+    Onleesbaar {
+        reden: String,
+    },
+}
+
+fn laatste_info(map: &Path) -> Result<LaatsteBetalingInfo, ExecuteError> {
+    Ok(match lees_bestand(&map.join(BETALINGBESTAND), Betaling::ontleed) {
+        // Zonder datamap is "geen betaling" niets waard.
+        Ok(None) => grendelpad(map).map(|_| LaatsteBetalingInfo::Geen)?,
+        Ok(Some(b)) => LaatsteBetalingInfo::Betaling {
+            handtekening: b.handtekening,
+            wallet: b.wallet,
+            ontvanger: b.ontvanger,
+            bedrag_lamports: b.bedrag_lamports.map(|bedrag| bedrag.to_string()),
+            tijdstip: b.tijdstip,
+        },
+        Err(reden) => LaatsteBetalingInfo::Onleesbaar { reden },
+    })
+}
+
+#[tauri::command]
+pub fn laatste_betaling(app: AppHandle) -> Result<LaatsteBetalingInfo, ExecuteError> {
+    laatste_info(&gegevensmap(&app)?)
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq)]
@@ -322,9 +480,16 @@ fn controleer(map: &Path, maak_rpc: impl FnOnce() -> Result<RpcClient, String>) 
         Stand::Onleesbaar(reden) => return Err(onleesbaar(&reden)),
     };
     let rpc = maak_rpc().map_err(ExecuteError::RpcError)?;
-    let (uitkomst, tekst) = bepaal_uitkomst(&rpc, &record);
-    if uitkomst != Uitkomst::Onbekend {
-        grendel.wis().map_err(|e| opslagfout(&format!("{tekst} Het record is niet te wissen"), &e))?;
+    let (uitkomst, mut tekst) = bepaal_uitkomst(&rpc, &record);
+    match uitkomst {
+        Uitkomst::Bevestigd => {
+            // Een opslagfout maakt van een geslaagde betaling geen fout.
+            if let Err(reden) = grendel.rond_betaling_af(&record) {
+                tekst.push_str(&format!(" Alleen het bijwerken op schijf lukte niet; Execute blijft uit. {reden}."));
+            }
+        }
+        Uitkomst::Onbekend => {}
+        _ => grendel.wis().map_err(|e| opslagfout(&format!("{tekst} Het record is niet te wissen"), &e))?,
     }
     Ok(Controleuitslag { uitkomst, melding: format!("{tekst} Handtekening:\n{}", record.handtekening) })
 }
@@ -447,7 +612,10 @@ mod tests {
     const ONTVANGER: Pubkey = Pubkey::new_from_array([0x22; 32]);
     const BETALER: Pubkey = Pubkey::new_from_array([0x33; 32]);
     const EIGEN: [u8; 64] = [0x55; 64];
+    const EERDER: [u8; 64] = [0x66; 64];
     const NONCE: u64 = 7;
+    const BEDRAG: u64 = 1_000_000;
+    const STOPCODE: i32 = 86;
     const GELDIG_TOT: u64 = 1150;
     const TIJDEN: Bevestigtijden = Bevestigtijden { interval: Duration::from_millis(5), tijdsgrens: Duration::from_millis(60) };
 
@@ -504,7 +672,7 @@ mod tests {
     }
 
     fn invoer() -> ExecuteActionInput {
-        let bedrag = 1_000_000u64;
+        let bedrag = BEDRAG;
         let payload = [&action_nonce_le_bytes(NONCE)[..], ONTVANGER.as_ref(), &bedrag.to_le_bytes()].concat();
         let challenge = URL_SAFE_NO_PAD.encode(build_expected_challenge(&WALLET, b"execute", &payload));
         let handtekening = p256::ecdsa::Signature::from_scalars([1u8; 32], [1u8; 32]).unwrap();
@@ -540,7 +708,35 @@ mod tests {
     }
 
     fn nep_record() -> Record {
-        Record::nieuw(&Signature::from(EIGEN), GELDIG_TOT, NONCE, &WALLET)
+        Record::nieuw(&Signature::from(EIGEN), GELDIG_TOT, NONCE, &WALLET, &ONTVANGER, BEDRAG)
+    }
+
+    // Zoals c2e06ed het schreef (§207). Het controlegetal is buiten deze code
+    // om berekend: base58(sha256("1|handtekening|1150|7|wallet|1766400000")).
+    const RECORD_VERSIE_1: &str = r#"{"versie":1,"handtekening":"2hxGyn4y9Mjkii76BqmxVoNYbTs3tw97bmtZRXnDoZPAw7VZTWhhk1aV11DtFgYGVibPaty4PQLHVLaKrT24NxGU","lastValidBlockHeight":1150,"actionNonce":7,"wallet":"29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2","tijdstip":1766400000,"controle":"HFw8o65DrR86tN7PudEizap5WXCsrhnFoU4LDmDAgqti"}"#;
+
+    // Een eerdere betaling, om te zien of die blijft staan of vervangen wordt.
+    fn zet_eerdere_betaling(map: &Path) {
+        let eerder = Betaling::uit(&Record::nieuw(&Signature::from(EERDER), 1, 1, &WALLET, &ONTVANGER, 5));
+        fs::write(map.join(BETALINGBESTAND), serde_json::to_vec(&eerder).unwrap()).unwrap();
+    }
+
+    // De handtekening van de getoonde laatste betaling.
+    fn laatste(map: &Path) -> String {
+        match laatste_info(map) {
+            Ok(LaatsteBetalingInfo::Betaling { handtekening, .. }) => handtekening,
+            andere => panic!("verwacht een betaling, kreeg {andere:?}"),
+        }
+    }
+
+    fn eerder() -> String {
+        Signature::from(EERDER).to_string()
+    }
+
+    pub(crate) fn stoppunt(plek: &str) {
+        if std::env::var("OPENSTAAND_STOPPUNT").is_ok_and(|p| p == plek) {
+            std::process::exit(STOPCODE);
+        }
     }
 
     // Een datamap zoals die er na het starten van de app is.
@@ -587,6 +783,7 @@ mod tests {
         let Some((Stand::Openstaand(r), false)) = gezien.lock().unwrap().take() else { panic!("geen record bij het versturen") };
         assert_eq!((r.handtekening.as_str(), r.last_valid_block_height, r.action_nonce), (eigen().as_str(), GELDIG_TOT, NONCE));
         assert_eq!(r.wallet, WALLET.to_string());
+        assert_eq!((r.versie, r.ontvanger, r.bedrag_lamports), (2, Some(ONTVANGER.to_string()), Some(BEDRAG)));
         let nu = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         assert!((nu - 60..=nu).contains(&r.tijdstip), "{}", r.tijdstip);
         assert_eq!(keer(&server, "sendTransaction"), 1);
@@ -598,7 +795,10 @@ mod tests {
     fn openstaand_bestanden_hebben_rechten_600() {
         use std::os::unix::fs::PermissionsExt;
         let map = map_met_record();
-        for naam in [RECORDBESTAND, GRENDELBESTAND] {
+        let ander = verse_map();
+        voer(ander.path(), &node_met_status(status("finalized", None))).unwrap();
+        fs::rename(ander.path().join(BETALINGBESTAND), map.path().join(BETALINGBESTAND)).unwrap();
+        for naam in [RECORDBESTAND, GRENDELBESTAND, BETALINGBESTAND] {
             let rechten = fs::metadata(map.path().join(naam)).unwrap().permissions().mode() & 0o777;
             assert_eq!(rechten, 0o600, "{naam}: {rechten:o}");
         }
@@ -691,7 +891,7 @@ mod tests {
     fn openstaand_schrijven_overschrijft_nooit_een_record() {
         let map = map_met_record();
         let voor = record_op_schijf(map.path());
-        let ander = Record::nieuw(&Signature::from([0x66; 64]), 1, 1, &WALLET);
+        let ander = Record::nieuw(&Signature::from(EERDER), 1, 1, &WALLET, &ONTVANGER, 1);
         geblokkeerd(Grendel::neem(map.path()).unwrap().schrijf(&ander));
         assert_eq!(record_op_schijf(map.path()), voor);
     }
@@ -865,7 +1065,16 @@ mod tests {
             anders("wallet", json!(ONTVANGER.to_string())),
             anders("handtekening", json!(Signature::from([0x66; 64]).to_string())),
             anders("extra", json!(1)),
-            herzegeld(|r| r.versie = 2),
+            anders("ontvanger", json!(WALLET.to_string())),
+            anders("ontvanger", Value::Null),
+            anders("bedragLamports", json!(BEDRAG + 1)),
+            RECORD_VERSIE_1.replace("1150", "1149").into_bytes(),
+            herzegeld(|r| r.versie = 3),
+            herzegeld(|r| r.versie = 1),
+            herzegeld(|r| r.ontvanger = None),
+            herzegeld(|r| r.bedrag_lamports = None),
+            herzegeld(|r| (r.ontvanger, r.bedrag_lamports) = (None, None)),
+            herzegeld(|r| r.ontvanger = Some("geen adres".to_string())),
             herzegeld(|r| r.wallet = "geen adres".to_string()),
             herzegeld(|r| r.handtekening = "kort".to_string()),
         ];
@@ -902,7 +1111,9 @@ mod tests {
         assert!(std::process::Command::new("mkfifo").arg(map.path().join(RECORDBESTAND)).status().unwrap().success());
         let (zender, ontvanger) = std::sync::mpsc::channel();
         let pad = map.path().to_path_buf();
-        std::thread::spawn(move || zender.send(lees(&pad)));
+        std::thread::spawn(move || {
+            let _ = zender.send(lees(&pad));
+        });
         let stand = ontvanger.recv_timeout(Duration::from_secs(5)).expect("lees() blijft hangen");
         assert!(matches!(stand, Stand::Onleesbaar(_)), "{stand:?}");
     }
@@ -1094,6 +1305,7 @@ mod tests {
         ];
         for (naam, verstuur, status, soort, blijft) in gevallen {
             let map = verse_map();
+            zet_eerdere_betaling(map.path());
             let server = node(move |m| match m {
                 "sendTransaction" => verstuur.clone(),
                 "getSignatureStatuses" => status.clone(),
@@ -1102,6 +1314,8 @@ mod tests {
             let uitslag = voer(map.path(), &server);
             assert!(format!("{uitslag:?}").trim_start_matches("Err(").starts_with(soort), "{naam}: {uitslag:?}");
             assert_eq!(lees(map.path()) != Stand::Geen, blijft, "{naam}");
+            // Alleen een geslaagde betaling vervangt de vorige.
+            assert_eq!(laatste(map.path()), if soort == "Ok" { eigen() } else { eerder() }, "{naam}");
             assert_eq!(keer(&server, "sendTransaction"), 1, "{naam}");
         }
     }
@@ -1164,9 +1378,11 @@ mod tests {
     #[test]
     fn openstaand_controle_niet_uitgevoerd_wist_het_record() {
         let map = map_met_record();
+        zet_eerdere_betaling(map.path());
         let server = keten(Keten::default());
         let u = controle(map.path(), &server);
         assert_eq!(u.uitkomst, Uitkomst::NietUitgevoerd);
+        assert_eq!(laatste(map.path()), eerder());
         assert!(u.melding.starts_with("Niet uitgevoerd"), "{}", u.melding);
         assert!(u.melding.lines().any(|r| r == eigen()), "{}", u.melding);
         assert_eq!(lees(map.path()), Stand::Geen);
@@ -1184,10 +1400,12 @@ mod tests {
             (instructiefout(), Uitkomst::Mislukt, "0x1771"),
         ] {
             let map = map_met_record();
+            zet_eerdere_betaling(map.path());
             // Ook als de blokhoogte nog laag is: een definitieve status volstaat.
             let server = keten(Keten { hoogte: 1, status: met_slot(1, status("finalized", fout)), ..Default::default() });
             let u = controle(map.path(), &server);
             assert_eq!(u.uitkomst, uitkomst);
+            assert_eq!(laatste(map.path()), if uitkomst == Uitkomst::Bevestigd { eigen() } else { eerder() });
             assert!(u.melding.contains(tekst) && u.melding.contains(&eigen()), "{}", u.melding);
             assert_eq!(lees(map.path()), Stand::Geen);
         }
@@ -1212,8 +1430,10 @@ mod tests {
         ];
         for (naam, k, tekst) in gevallen {
             let map = map_met_record();
+            zet_eerdere_betaling(map.path());
             let voor = record_op_schijf(map.path());
             let u = controle(map.path(), &keten(k));
+            assert_eq!(laatste(map.path()), eerder(), "{naam}");
             assert_eq!(u.uitkomst, Uitkomst::Onbekend, "{naam}: {}", u.melding);
             assert!(u.melding.contains(tekst), "{naam}: {}", u.melding);
             assert_eq!(record_op_schijf(map.path()), voor, "{naam}");
@@ -1321,8 +1541,10 @@ mod tests {
             assert!(!tekst.contains(&h[..8]), "de melding verklapt de tekens niet: {tekst}");
             assert_eq!(record_op_schijf(map.path()).handtekening, h, "{bevestiging:?}");
         }
+        zet_eerdere_betaling(map.path());
         geef_vrij(map.path(), &h[..8]).unwrap();
         assert_eq!(lees(map.path()), Stand::Geen);
+        assert_eq!(laatste(map.path()), eerder());
         // Er is niets meer om vrij te geven.
         geef_vrij(map.path(), "").unwrap();
         assert_eq!(voer(map.path(), &node_met_status(status("finalized", None))).unwrap(), h);
@@ -1366,11 +1588,291 @@ mod tests {
         }
     }
 
+    // §209. De inhoud van de laatste betaling, zoals de interface hem krijgt.
+    #[test]
+    fn betaling_na_succes_en_na_statuscontrole() {
+        let via_controle = map_met_record();
+        controle(via_controle.path(), &node_met_status(status("finalized", None)));
+        let via_uitvoering = verse_map();
+        assert_eq!(laatste_info(via_uitvoering.path()).unwrap(), LaatsteBetalingInfo::Geen);
+        voer(via_uitvoering.path(), &node_met_status(status("finalized", None))).unwrap();
+        let nu = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        for map in [via_controle, via_uitvoering] {
+            let j = serde_json::to_value(laatste_info(map.path()).unwrap()).unwrap();
+            let tijdstip = j["tijdstip"].as_u64().unwrap();
+            assert!((nu - 60..=nu).contains(&tijdstip), "{tijdstip}");
+            assert_eq!(
+                j,
+                json!({ "soort": "betaling", "handtekening": eigen(), "wallet": WALLET.to_string(),
+                    "ontvanger": ONTVANGER.to_string(), "bedragLamports": "1000000", "tijdstip": tijdstip })
+            );
+            assert_eq!(lees(map.path()), Stand::Geen);
+            assert!(!map.path().join(TIJDELIJK_BETALINGBESTAND).exists());
+        }
+        assert_eq!(serde_json::to_value(LaatsteBetalingInfo::Geen).unwrap(), json!({ "soort": "geen" }));
+        assert_eq!(
+            serde_json::to_value(LaatsteBetalingInfo::Onleesbaar { reden: "r".into() }).unwrap(),
+            json!({ "soort": "onleesbaar", "reden": "r" })
+        );
+    }
+
+    // Een record van vóór §209 blokkeert, is te controleren en vrij te geven, en
+    // levert bij Bevestigd ook een laatste betaling op, zonder ontvanger en bedrag.
+    #[test]
+    fn betaling_record_van_versie_1_blijft_leesbaar_en_blokkeert() {
+        let oude_map = || {
+            let map = verse_map();
+            fs::write(map.path().join(RECORDBESTAND), RECORD_VERSIE_1).unwrap();
+            map
+        };
+        let map = oude_map();
+        let server = node_met_status(status("finalized", None));
+        assert!(geblokkeerd(voer(map.path(), &server)).contains(&eigen()));
+        assert!(server.verzoeken().is_empty());
+        assert_eq!(
+            info(map.path()).unwrap(),
+            OpenstaandInfo::Openstaand { handtekening: eigen(), wallet: WALLET.to_string(), tijdstip: 1_766_400_000 }
+        );
+        assert_eq!(controle(map.path(), &server).uitkomst, Uitkomst::Bevestigd);
+        assert_eq!(
+            serde_json::to_value(laatste_info(map.path()).unwrap()).unwrap(),
+            json!({ "soort": "betaling", "handtekening": eigen(), "wallet": WALLET.to_string(),
+                "ontvanger": null, "bedragLamports": null, "tijdstip": 1_766_400_000 })
+        );
+        let map = oude_map();
+        assert_eq!(controle(map.path(), &keten(Keten::default())).uitkomst, Uitkomst::NietUitgevoerd);
+        let map = oude_map();
+        geef_vrij(map.path(), &eigen()[..8]).unwrap();
+        assert_eq!(lees(map.path()), Stand::Geen);
+    }
+
+    // Het kindproces van de test hieronder; zonder die variabele doet dit niets.
+    #[test]
+    fn betaling_hulpproces_stopt_halverwege() {
+        let Some(map) = std::env::var_os("OPENSTAAND_STOPMAP").map(PathBuf::from) else { return };
+        let server = node_met_status(status("finalized", None));
+        if std::env::var_os("OPENSTAAND_STOPCONTROLE").is_some() {
+            controle(&map, &server);
+        } else {
+            voer(&map, &server).unwrap();
+        }
+    }
+
+    // De invariant: na een crash op elk moment na het versturen toont de
+    // herstarte app het openstaande record of deze betaling, nooit geen van
+    // beide. Het proces stopt echt, op elk stoppunt in de code.
+    #[test]
+    fn betaling_crash_op_elk_stoppunt() {
+        // (statuscontrole, stoppunt, record staat er nog, deze betaling is bewaard)
+        let gevallen = [
+            (false, RECORDBESTAND, false, false), // nog niet verstuurd
+            (false, "verstuurd", true, false),
+            (false, "bevestigd", true, false),
+            (false, BETALINGBESTAND, true, false),
+            (false, "bewaard", true, true),
+            (false, "gewist", false, true),
+            (true, "bevestigd", true, false),
+            (true, BETALINGBESTAND, true, false),
+            (true, "bewaard", true, true),
+            (true, "gewist", false, true),
+        ];
+        for (bij_controle, plek, open, bewaard) in gevallen {
+            let naam = format!("controle={bij_controle}, {plek}");
+            let map = if bij_controle { map_met_record() } else { verse_map() };
+            zet_eerdere_betaling(map.path());
+            let mut kind = std::process::Command::new(std::env::current_exe().unwrap());
+            kind.args(["--exact", "openstaand::tests::betaling_hulpproces_stopt_halverwege"])
+                .env("OPENSTAAND_STOPMAP", map.path())
+                .env("OPENSTAAND_STOPPUNT", plek)
+                .stdout(std::process::Stdio::null());
+            if bij_controle {
+                kind.env("OPENSTAAND_STOPCONTROLE", "1");
+            }
+            assert_eq!(kind.status().unwrap().code(), Some(STOPCODE), "{naam}: niet op het stoppunt gestopt");
+
+            // Herstart.
+            maak_datamap(map.path()).unwrap();
+            assert_eq!(laatste(map.path()), if bewaard { eigen() } else { eerder() }, "{naam}");
+            assert_eq!(lees(map.path()) != Stand::Geen, open, "{naam}");
+            assert!(open || bewaard || plek == RECORDBESTAND, "{naam}: geen van beide");
+            if open {
+                let server = node_met_status(status("finalized", None));
+                assert_eq!(record_op_schijf(map.path()).handtekening, eigen(), "{naam}");
+                geblokkeerd(voer(map.path(), &server));
+                assert_eq!(controle(map.path(), &server).uitkomst, Uitkomst::Bevestigd, "{naam}");
+                assert_eq!((laatste(map.path()), lees(map.path())), (eigen(), Stand::Geen), "{naam}");
+            }
+        }
+    }
+
+    // Bewaren lukt niet: de betaling blijft geslaagd, het record blijft staan en
+    // Execute blijft uit, bij de uitvoering en bij de statuscontrole.
+    #[test]
+    fn betaling_bewaren_mislukt_houdt_het_record_en_is_geen_fout() {
+        let map = verse_map();
+        zet_eerdere_betaling(map.path());
+        let bezet = map.path().join(TIJDELIJK_BETALINGBESTAND);
+        fs::create_dir_all(bezet.join("bezet")).unwrap();
+        let server = node_met_status(status("finalized", None));
+        assert_eq!(voer(map.path(), &server).unwrap(), eigen());
+        let blijft = || {
+            assert_eq!(record_op_schijf(map.path()).handtekening, eigen());
+            assert_eq!(laatste(map.path()), eerder());
+        };
+        blijft();
+        geblokkeerd(voer(map.path(), &server));
+        let u = controle(map.path(), &server);
+        assert_eq!(u.uitkomst, Uitkomst::Bevestigd);
+        assert!(u.melding.starts_with("De transactie is uitgevoerd en definitief bevestigd."), "{}", u.melding);
+        assert!(u.melding.contains("Execute blijft uit") && u.melding.lines().any(|r| r == eigen()), "{}", u.melding);
+        blijft();
+        fs::remove_dir_all(bezet).unwrap();
+        controle(map.path(), &server);
+        assert_eq!((laatste(map.path()), lees(map.path())), (eigen(), Stand::Geen));
+    }
+
+    // Hernoemd, maar de map niet naar schijf te krijgen: na stroomuitval kan de
+    // betaling weg zijn, dus het record moet blijven.
+    #[cfg(unix)]
+    #[test]
+    fn betaling_fsync_fout_van_de_map_houdt_het_record() {
+        let map = verse_map();
+        let pad = map.path().to_path_buf();
+        let server = node(move |m| match m {
+            "getSignatureStatuses" => {
+                rechten(&pad, 0o300);
+                met_slot(1, status("finalized", None))
+            }
+            _ => verzenden(m),
+        });
+        let uitslag = voer(map.path(), &server);
+        let als_root = File::open(map.path()).is_ok();
+        rechten(map.path(), 0o700);
+        assert_eq!(uitslag.unwrap(), eigen());
+        if !als_root {
+            assert_eq!(record_op_schijf(map.path()).handtekening, eigen());
+        }
+    }
+
+    // Bewaard, maar het record is niet te wissen: ook dat is geen fout.
+    #[test]
+    fn betaling_wissen_mislukt_na_bewaren_is_geen_fout() {
+        for bij_controle in [false, true] {
+            let map = if bij_controle { map_met_record() } else { verse_map() };
+            let pad = map.path().join(RECORDBESTAND);
+            let server = node(move |m| {
+                if m != "getSignatureStatuses" {
+                    return verzenden(m);
+                }
+                fs::remove_file(&pad).unwrap();
+                fs::create_dir(&pad).unwrap();
+                met_slot(1, status("finalized", None))
+            });
+            if bij_controle {
+                let u = controle(map.path(), &server);
+                assert_eq!(u.uitkomst, Uitkomst::Bevestigd);
+                assert!(u.melding.contains("Execute blijft uit"), "{}", u.melding);
+            } else {
+                assert_eq!(voer(map.path(), &server).unwrap(), eigen());
+            }
+            assert_eq!(laatste(map.path()), eigen());
+            assert!(matches!(lees(map.path()), Stand::Onleesbaar(_)));
+        }
+    }
+
+    // Onleesbaar: melden met het pad, en niet blokkeren. De volgende betaling
+    // vervangt het bestand.
+    #[test]
+    fn betaling_onleesbaar_bestand_blokkeert_niet() {
+        let goed = serde_json::to_value(Betaling::uit(&nep_record())).unwrap();
+        let anders = |veld: &str, waarde: Value| {
+            let mut v = goed.clone();
+            v[veld] = waarde;
+            v.to_string().into_bytes()
+        };
+        let mut andere_versie = Betaling::uit(&nep_record());
+        andere_versie.versie = 2;
+        andere_versie.controle = andere_versie.bereken_controle();
+        let gevallen = [
+            vec![],
+            b"kapot".to_vec(),
+            anders("bedragLamports", json!(1)),
+            anders("ontvanger", json!(WALLET.to_string())),
+            anders("wallet", json!(ONTVANGER.to_string())),
+            anders("handtekening", json!(eerder())),
+            anders("tijdstip", json!(1)),
+            anders("extra", json!(1)),
+            serde_json::to_vec(&andere_versie).unwrap(),
+            [goed.to_string().as_bytes(), &vec![b' '; 5000]].concat(),
+        ];
+        for inhoud in gevallen {
+            let map = verse_map();
+            let pad = map.path().join(BETALINGBESTAND);
+            fs::write(&pad, &inhoud).unwrap();
+            let naam = String::from_utf8_lossy(&inhoud[..inhoud.len().min(400)]).to_string();
+            match laatste_info(map.path()) {
+                Ok(LaatsteBetalingInfo::Onleesbaar { reden }) => assert!(reden.contains(&pad.display().to_string()), "{reden}"),
+                andere => panic!("{naam}: {andere:?}"),
+            }
+            assert_eq!(info(map.path()).unwrap(), OpenstaandInfo::Geen);
+            assert_eq!(voer(map.path(), &node_met_status(status("finalized", None))).unwrap(), eigen());
+            assert_eq!((laatste(map.path()), lees(map.path())), (eigen(), Stand::Geen), "{naam}");
+        }
+    }
+
+    // Geen gewoon bestand: melden zonder te hangen of een koppeling te volgen.
+    // Zonder datamap een fout, geen "geen betaling".
+    #[cfg(unix)]
+    #[test]
+    fn betaling_geen_gewoon_bestand_of_geen_datamap() {
+        type Maak = fn(&Path);
+        let gevallen: [Maak; 3] = [
+            |p| assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success()),
+            |p| fs::create_dir(p).unwrap(),
+            |p| {
+                fs::write(p.with_file_name("doel"), serde_json::to_vec(&Betaling::uit(&nep_record())).unwrap()).unwrap();
+                std::os::unix::fs::symlink("doel", p).unwrap();
+            },
+        ];
+        for maak in gevallen {
+            let map = verse_map();
+            maak(&map.path().join(BETALINGBESTAND));
+            let (zender, ontvanger) = std::sync::mpsc::channel();
+            let pad = map.path().to_path_buf();
+            std::thread::spawn(move || zender.send(laatste_info(&pad)));
+            let antwoord = ontvanger.recv_timeout(Duration::from_secs(5)).expect("laatste_info() blijft hangen");
+            assert!(matches!(&antwoord, Ok(LaatsteBetalingInfo::Onleesbaar { reden }) if reden.contains("geen gewoon bestand")), "{antwoord:?}");
+        }
+        let leeg = tempfile::tempdir().unwrap();
+        opslagfout_met(laatste_info(leeg.path()), leeg.path());
+    }
+
+    // §209 C. Twee handtekeningen van 5.000 lamports: 9.999 is te weinig, 10.000
+    // is genoeg.
+    #[test]
+    fn fee_payer_drempel_is_tienduizend_lamports() {
+        for (saldo, genoeg) in [(9_999u64, false), (10_000, true)] {
+            let map = verse_map();
+            let server = node(move |m| match m {
+                "getBalance" => met_slot(1, json!(saldo)),
+                "getSignatureStatuses" => met_slot(1, status("finalized", None)),
+                _ => verzenden(m),
+            });
+            let uitslag = voer(map.path(), &server);
+            if genoeg {
+                assert_eq!(uitslag.unwrap(), eigen());
+            } else {
+                assert!(matches!(uitslag, Err(ExecuteError::InsufficientFeePayerBalance)), "{uitslag:?}");
+                assert_eq!(server.verzoeken(), ["getBalance"]);
+            }
+        }
+    }
+
     // Een commando dat op een van de drie plekken ontbreekt, werkt pas in de
     // echte app niet.
     #[test]
     fn openstaand_commandos_zijn_overal_aangemeld() {
-        for naam in ["openstaande_transactie", "controleer_openstaande_transactie", "geef_openstaande_transactie_vrij"] {
+        for naam in ["openstaande_transactie", "controleer_openstaande_transactie", "geef_openstaande_transactie_vrij", "laatste_betaling"] {
             assert!(include_str!("lib.rs").contains(&format!("openstaand::{naam},")), "lib.rs: {naam}");
             assert!(include_str!("../build.rs").contains(&format!("\"{naam}\"")), "build.rs: {naam}");
             let recht = format!("\"allow-{}\"", naam.replace('_', "-"));

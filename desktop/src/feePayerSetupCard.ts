@@ -24,41 +24,37 @@ interface FeePayerInfo {
  * welk adres hij met devnet-SOL moet funden voor transactiekosten.
  */
 export async function showFeePayerSetupCard(): Promise<string> {
-  while (true) {
-    const result = await showConfirmationCard({
-      eyebrow: "Eenmalige installatie",
-      headline: () => `
-        Kies een wachtwoord voor je lokale fee-payer-sleuteltje<br />
-        ${FEE_PAYER_EXPLANATION}
-      `,
-      fields: [
-        { id: "password", label: "Wachtwoord", defaultValue: "", type: "password" },
-        { id: "passwordConfirm", label: "Wachtwoord (nogmaals)", defaultValue: "", type: "password" },
-      ],
-      validate: (raw) => {
-        if (raw.password.length < 8) {
-          return { error: "Wachtwoord moet minstens 8 tekens zijn." };
-        }
-        if (raw.password !== raw.passwordConfirm) {
-          return { error: "De twee wachtwoorden komen niet overeen." };
-        }
-        return { values: { password: raw.password } };
-      },
-      confirmLabel: "Aanmaken",
-      denyLabel: "Later",
-    });
+  const result = await showConfirmationCard({
+    eyebrow: "Eenmalige installatie",
+    headline: () => `
+      Kies een wachtwoord voor je lokale fee-payer-sleuteltje<br />
+      ${FEE_PAYER_EXPLANATION}
+    `,
+    fields: [
+      { id: "password", label: "Wachtwoord", defaultValue: "", type: "password" },
+      { id: "passwordConfirm", label: "Wachtwoord (nogmaals)", defaultValue: "", type: "password" },
+    ],
+    validate: (raw) => {
+      if (raw.password.length < 8) {
+        return { error: "Wachtwoord moet minstens 8 tekens zijn." };
+      }
+      if (raw.password !== raw.passwordConfirm) {
+        return { error: "De twee wachtwoorden komen niet overeen." };
+      }
+      return { values: { password: raw.password } };
+    },
+    confirmLabel: "Aanmaken",
+    singleButton: true,
+  });
 
-    if (!result) {
-      // "Later" geeft geen zinvolle app-toestand hier - de rest van de UI
-      // heeft een ontgrendelde fee-payer nodig. Toon de kaart opnieuw i.p.v.
-      // de gebruiker met een kapotte, halfklare app achter te laten.
-      continue;
-    }
-
-    const info = await invoke<FeePayerInfo>("setup_fee_payer", { password: result.password });
-    await showFeePayerFundingCard(info.pubkeyBase58);
-    return info.pubkeyBase58;
+  if (!result) {
+    // Er is geen weigerknop: null betekent dat er geen plek voor de kaart is.
+    throw new Error("Geen #preview-root in de pagina.");
   }
+
+  const info = await invoke<FeePayerInfo>("setup_fee_payer", { password: result.password });
+  await showFeePayerFundingCard(info.pubkeyBase58);
+  return info.pubkeyBase58;
 }
 
 async function showFeePayerFundingCard(pubkeyBase58: string): Promise<void> {
@@ -87,7 +83,7 @@ async function showFeePayerFundingCard(pubkeyBase58: string): Promise<void> {
         fields: [],
         validate: () => ({ values: {} }),
         confirmLabel: "Doorgaan",
-        denyLabel: "Doorgaan",
+        singleButton: true,
       });
     } catch (err: any) {
       // Rust-commands geven bij een fout de geserialiseerde foutenum terug
@@ -99,7 +95,7 @@ async function showFeePayerFundingCard(pubkeyBase58: string): Promise<void> {
         fields: [],
         validate: () => ({ values: {} }),
         confirmLabel: "Doorgaan",
-        denyLabel: "Doorgaan",
+        singleButton: true,
       });
     }
   }

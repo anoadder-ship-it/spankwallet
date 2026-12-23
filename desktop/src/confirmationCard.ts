@@ -5,10 +5,13 @@
  * cross-package-import: desktop/ en client/ zijn losse projecten (aparte
  * package.json/Vite-build), geen gedeelde build-pipeline.
  *
- * Enige toevoeging t.o.v. het origineel: een optioneel `type`-veld per
+ * Toevoeging t.o.v. het origineel: een optioneel `type`-veld per
  * ConfirmationCardField (default "text", ongewijzigd gedrag) - nodig voor
  * de fee-payer-wachtwoordkaarten (`type: "password"`), die als enige in
  * deze app een niet-zichtbaar invoerveld nodig hebben.
+ *
+ * STATUS.md sectie 209: `singleButton` laat de weigerknop weg, voor kaarten
+ * waar beide knoppen hetzelfde deden. Ook dat staat alleen in deze kopie.
  *
  * STATUS.md sectie 196: escapeHtml escapet alle vijf de HTML-tekens (ook `"`
  * en `'`), zodat hij ook in een attribuutwaarde veilig is. De velden van de
@@ -57,6 +60,8 @@ export interface ShowConfirmationCardOptions {
   validate: (rawValues: Record<string, string>) => ConfirmationCardValidateResult;
   denyLabel?: string;
   confirmLabel?: string;
+  /** Alleen de bevestigknop: er valt niets te weigeren. */
+  singleButton?: boolean;
   friction?: "click" | "hold";
   holdDurationMs?: number;
   tone?: "default" | "danger";
@@ -87,6 +92,10 @@ export function showConfirmationCard(
         ? `<span class="preview-hold-fill" id="preview-hold-fill"></span><span class="preview-hold-label">${options.confirmLabel ?? "Ingedrukt houden om te bevestigen"}</span>`
         : (options.confirmLabel ?? "Bevestig en teken");
 
+    const denyBtnHtml = options.singleButton
+      ? ""
+      : `<button type="button" class="preview-btn preview-deny" id="preview-deny-btn">${options.denyLabel ?? "Weiger"}</button>`;
+
     // Velden (STATUS.md sectie 196): het geraamte hieronder is vaste opmaak
     // zonder enige variabele inhoud, met dezelfde witruimte als voorheen, zodat
     // de opgebouwde kaart gelijk blijft. Label, id, type en beginwaarde worden
@@ -109,7 +118,7 @@ export function showConfirmationCard(
       ${fieldsHtml}
       <div class="preview-error" id="preview-error"></div>
       <div class="preview-actions">
-        <button type="button" class="preview-btn preview-deny" id="preview-deny-btn">${options.denyLabel ?? "Weiger"}</button>
+        ${denyBtnHtml}
         <button type="button" class="${confirmBtnClass}" id="preview-confirm-btn">${confirmBtnInner}</button>
       </div>
     `;
@@ -154,7 +163,7 @@ export function showConfirmationCard(
       root.innerHTML = "";
     }
 
-    card.querySelector("#preview-deny-btn")!.addEventListener("click", () => {
+    card.querySelector("#preview-deny-btn")?.addEventListener("click", () => {
       cleanup();
       resolve(null);
     });

@@ -46,6 +46,7 @@ import { thresholdChangePanelState, renderThresholdChangePanel } from "./thresho
 import { readSpendWindow } from "./spendWindow";
 import {
   derivePasskeysPda,
+  hasAdditionalPasskey,
   readPasskeysAccount,
   buildAddPasskeyTransaction,
   buildRemovePasskeyTransaction,
@@ -923,13 +924,11 @@ async function runStep12(): Promise<void> {
     }
     log("count: " + passkeys.count);
     log("owner_passkey_revoked: " + passkeys.ownerPasskeyRevoked);
-    log("additional_passkeys[0]: " + bytesToHex(passkeys.additionalPasskeys[0]));
-    if (
-      passkeys.count !== 1 ||
-      bytesToHex(passkeys.additionalPasskeys[0]) !== bytesToHex(newPasskeyBytes)
-    ) {
-      log("FOUT: de op-chain geregistreerde sleutel komt niet overeen met wat in de");
-      log("bevestigingskaart is bevestigd (onverwacht).");
+    passkeys.additionalPasskeys.forEach((passkey, i) => log(`additional_passkeys[${i}]: ` + bytesToHex(passkey)));
+    // STATUS.md sectie 209: de wallet kan al eerder extra sleutels hebben gekregen.
+    if (!hasAdditionalPasskey(passkeys, newPasskeyBytes)) {
+      log("FOUT: de sleutel die in de bevestigingskaart is bevestigd, staat niet tussen");
+      log("de op-chain geregistreerde extra sleutels (onverwacht).");
       return;
     }
     if (bytesToHex(newPasskeyBytes) !== bytesToHex(lastPasskeyPublicKey2)) {
@@ -942,8 +941,8 @@ async function runStep12(): Promise<void> {
       log("niet een bug - herstart bij stap 11 om een schone run te doen.");
     }
     log("");
-    log("SUCCES - add_passkey heeft het passkeys-account daadwerkelijk aangemaakt");
-    log("(init_if_needed) en PASSKEY 2 geregistreerd, ondertekend door PASSKEY 1.");
+    log("SUCCES - add_passkey heeft PASSKEY 2 daadwerkelijk geregistreerd in het");
+    log("passkeys-account, ondertekend door PASSKEY 1.");
     log("");
     log("Klaar voor stap 13 - dat bewijst pas dat PASSKEY 2 ook daadwerkelijk");
     log("ZELFSTANDIG zeggenschap heeft, niet enkel dat de registratie zelf slaagde.");

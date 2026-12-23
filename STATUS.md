@@ -21196,7 +21196,7 @@ Rust "geen" heeft geantwoord; een fout of onbekend antwoord houdt hem uit.
 
 - Eerlijk over de volgorde: de code en de tests zijn samen geschreven en waren meteen groen. Het rood-bewijs is daarna
   geleverd door de nieuwe tests te draaien tegen de oude code of een lege uitvoering: transport 5 rood, zonder record en
-  grendel 12 rood, zonder statuscontrole 6 rood, vrijgeven zonder controle 2 rood, oude interface 9 rood.
+  grendel 12 rood, zonder statuscontrole 6 rood, vrijgeven zonder controle 2 rood, oude interface 10 rood.
 - 60 Rust-mutaties: op de eindstand alle rood. Vijf overleefden eerst; daarvoor zijn tests
   toegevoegd (fsync-fout van de map, nooit overschrijven, named pipe, client niet op finalized).
 - 19 interfacemutaties: alle rood. Eén overleefde eerst (stand na een uitvoering niet afwachten) en heeft nu een test.
@@ -21231,7 +21231,48 @@ Rust "geen" heeft geantwoord; een fout of onbekend antwoord houdt hem uit.
 - De statuscontrole is, net als `execute_action`, een synchroon commando: de interface kan stilstaan, hooguit ongeveer 30 s
   (drie verzoeken van 10 s). Niet gemeten.
 
-**Stand.** Niet gecommit. In de werkboom: onder `desktop/src-tauri/` `build.rs`, `capabilities/default.json`, `src/execute.rs`,
+### Herstellen na de beoordeling (ronde B-prime-4H, 2026-12-23)
+
+De getallen hierboven zijn die van B-prime-4 (commit `c2e06ed`). De beoordeling vond kleine punten; die zijn hersteld:
+
+- **Verdwenen datamap.** Verdween de map terwijl de app draaide, dan maakte de volgende uitvoering hem leeg opnieuw aan en
+  verstuurde gewoon: het record was weg en telde als "geen". Nu ontstaan de map en het grendelbestand alleen bij het starten
+  van de app (`bij_start`, in `setup` van Tauri). `execute_action`, de statuscontrole en het vrijgeven weigeren met het pad
+  als een van beide ontbreekt. Op de map alleen letten is niet genoeg: Tauri geeft WebKit dezelfde map als opslagplek, dus
+  die kan leeg terugkomen. De interface krijgt dan een fout in plaats van "geen" en houdt Execute uit.
+- `load_or_create_salt` (`fee_payer.rs`) maakte de map ook aan. Dat is weg; de fee-payer aanmaken zonder map is nu een fout met
+  het pad.
+- **Vreemd grendelbestand.** Een named pipe op die plek liet de app hangen, een symlink werd gevolgd. Nu is alles wat geen
+  gewoon bestand is een fout met het pad. Er wordt eerst gekeken en dan geopend; wie precies daartussen het bestand
+  verwisselt, komt daar nog langs. Dat kan alleen iemand die al in de datamap mag schrijven.
+- **Teksten.** Is de stand onbekend, dan zegt de interface niet meer dat er een transactie openstaat, maar dat dit niet bekend
+  is. Het aantal rode tests tegen de oude interface was 10, niet 9.
+- **Extra tests** voor mutaties die groen bleven: een record zonder leesrecht (bestand met rechten 000, en een map zonder
+  zoekrecht), Execute standaard uit en paneel standaard verborgen in `index.html`, handtekening selecteerbaar, wallet en datum
+  getoond, statusknop zichtbaar, invoerveld nooit vooraf ingevuld, en alles op slot tot Rust geantwoord heeft.
+
+Rood-bewijs: tegen het oude gedrag 4 Rust-tests en 3 interfacetests rood. De andere nieuwe tests waren daar groen, want ze
+bewaken gedrag dat al goed was; hun bewijs is de mutaties. 20 Rust-mutaties en 23
+interfacemutaties: alle rood. De 60 en 19 mutaties van B-prime-4 zijn niet allemaal herhaald, alleen vier rond de grendel.
+
+| controle | uitkomst |
+|---|---|
+| `cargo test --locked --offline` | 116 geslaagd (was 108), gedraaid in twee delen: 115 en 1 |
+| `cargo check` | geen waarschuwingen |
+| `cargo clippy --all-targets` | alleen de 2 bekende in `fee_payer.rs` |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `tsc --noEmit` in `desktop/` | 0 fouten |
+| `npm run test:unit` | 420 geslaagd (was 412) |
+
+Open punt: is de map weg en start je de app opnieuw, dan begint hij met een lege map en weet hij niet dat er iets openstond. De
+melding waarschuwt daarvoor. Ook hier is de echte app niet gedraaid; dat `setup` klaar is vóór het eerste commando is gelezen in
+Tauri 2.11.5, niet gemeten. Logs staan buiten de repo in `~/spankwallet-b4h-bewijs-2026-12-23/`.
+
+**Stand van B-prime-4H.** Niet gecommit. In de werkboom: onder `desktop/src-tauri/src/` `openstaand.rs`, `fee_payer.rs` en
+`lib.rs`; onder `desktop/src/` `main.ts` en `executeFout.ts`; verder `tests/unit/executeFout.ts`,
+`tests/unit/openstaandeTransactie.ts` en deze sectie. Michel commit zelf.
+
+**Stand van B-prime-4** (daarna gecommit als `c2e06ed`). In de werkboom: onder `desktop/src-tauri/` `build.rs`, `capabilities/default.json`, `src/execute.rs`,
 `src/lib.rs`, `src/rpc_sender.rs` en `src/openstaand.rs` (nieuw); onder `desktop/` `index.html`, `src/main.ts`,
 `src/executeFout.ts` en `src/openstaandeTransactie.ts` (nieuw); verder `tests/unit/executeFout.ts`,
 `tests/unit/executeWacht.ts`, `tests/unit/openstaandeTransactie.ts` (nieuw) en deze sectie. Na een onafhankelijke beoordeling

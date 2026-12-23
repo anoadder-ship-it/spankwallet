@@ -8,6 +8,11 @@
 // exclusieve bestandsvergrendeling, dus ook tussen twee processen van de app.
 // Het besturingssysteem laat hem los als het proces stopt. Er is geen toestand
 // in het geheugen: de map is de waarheid.
+//
+// Daarom ontstaan de map en het grendelbestand alleen bij het starten van de
+// app (bij_start). Verdwijnt de map daarna, dan is ook een record weg, en mag een
+// lege nieuwe map niet als "geen record" tellen. De map zelf kan leeg terugkomen
+// (WebKit bewaart er ook gegevens); het grendelbestand niet.
 use crate::challenge::{read_action_nonce, SPANKWALLET_PROGRAM_ID};
 use crate::execute::{lees_account_vanaf, vraag_status, ExecuteError, Statusronde};
 use crate::rpc::{rpc_client, rpc_error_text};
@@ -132,6 +137,44 @@ fn synchroniseer_map(map: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Maakt de map en het grendelbestand aan als ze er niet zijn; een bestaand
+// record blijft staan. create_new opent nooit iets wat er al staat, dus dit
+// blijft niet hangen op een named pipe en volgt geen symlink.
+fn maak_datamap(map: &Path) -> Result<(), ExecuteError> {
+    fs::create_dir_all(map).map_err(|e| opslagfout(&format!("app-datamap {} niet te maken", map.display()), &e))?;
+    let pad = map.join(GRENDELBESTAND);
+    match alleen_eigenaar(OpenOptions::new().write(true).create_new(true)).open(&pad) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            Err(opslagfout(&format!("grendelbestand {} niet te maken", pad.display()), &e))
+        }
+        _ => Ok(()),
+    }
+}
+
+// Alleen aanroepen bij het starten van de app. Een fout houdt de app niet
+// tegen: zonder grendelbestand weigert Grendel::neem met een melding.
+pub(crate) fn bij_start(app: &AppHandle) {
+    if let Err(e) = gegevensmap(app).and_then(|map| maak_datamap(&map)) {
+        eprintln!("{e:?}");
+    }
+}
+
+// Eerst kijken, dan pas openen: openen van een named pipe blijft hangen.
+fn grendelpad(map: &Path) -> Result<PathBuf, ExecuteError> {
+    let pad = map.join(GRENDELBESTAND);
+    match fs::symlink_metadata(&pad) {
+        Ok(info) if info.is_file() => Ok(pad),
+        Ok(_) => Err(ExecuteError::OpslagFout(format!("{} is geen gewoon bestand. Er is nu niets verstuurd.", pad.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(ExecuteError::OpslagFout(format!(
+            "De app-datamap of het grendelbestand daarin ontbreekt: {}. Er is nu niets verstuurd. Zet de map terug. \
+             Start je de app opnieuw zonder die map, dan weet de app niet meer of er nog een transactie openstond; \
+             kijk dan eerst in een explorer.",
+            pad.display()
+        ))),
+        Err(e) => Err(opslagfout(&format!("grendelbestand {} niet te controleren", pad.display()), &e)),
+    }
+}
+
 pub(crate) struct Grendel {
     map: PathBuf,
     // Vergrendeld zolang deze waarde leeft.
@@ -149,10 +192,12 @@ impl Drop for Grendel {
 
 impl Grendel {
     pub(crate) fn neem(map: &Path) -> Result<Self, ExecuteError> {
-        fs::create_dir_all(map).map_err(|e| opslagfout("app-datamap niet te maken", &e))?;
-        let bestand = alleen_eigenaar(OpenOptions::new().create(true).truncate(false).write(true))
-            .open(map.join(GRENDELBESTAND))
-            .map_err(|e| opslagfout("grendelbestand niet te openen", &e))?;
+        let pad = grendelpad(map)?;
+        // Zonder create: verdwijnt hij net nu, dan is dat een fout.
+        let bestand = OpenOptions::new()
+            .write(true)
+            .open(&pad)
+            .map_err(|e| opslagfout(&format!("grendelbestand {} niet te openen", pad.display()), &e))?;
         match bestand.try_lock() {
             Ok(()) => Ok(Grendel { map: map.to_path_buf(), bestand }),
             Err(TryLockError::WouldBlock) => Err(ExecuteError::Geblokkeerd(
@@ -230,17 +275,18 @@ pub enum OpenstaandInfo {
     Onleesbaar { reden: String },
 }
 
-fn info(map: &Path) -> OpenstaandInfo {
-    match lees(map) {
-        Stand::Geen => OpenstaandInfo::Geen,
+fn info(map: &Path) -> Result<OpenstaandInfo, ExecuteError> {
+    Ok(match lees(map) {
+        // Zonder datamap is "geen record" niets waard.
+        Stand::Geen => grendelpad(map).map(|_| OpenstaandInfo::Geen)?,
         Stand::Openstaand(r) => OpenstaandInfo::Openstaand { handtekening: r.handtekening, wallet: r.wallet, tijdstip: r.tijdstip },
         Stand::Onleesbaar(reden) => OpenstaandInfo::Onleesbaar { reden },
-    }
+    })
 }
 
 #[tauri::command]
 pub fn openstaande_transactie(app: AppHandle) -> Result<OpenstaandInfo, ExecuteError> {
-    Ok(info(&gegevensmap(&app)?))
+    info(&gegevensmap(&app)?)
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq)]
@@ -497,8 +543,22 @@ mod tests {
         Record::nieuw(&Signature::from(EIGEN), GELDIG_TOT, NONCE, &WALLET)
     }
 
-    fn map_met_record() -> tempfile::TempDir {
+    // Een datamap zoals die er na het starten van de app is.
+    fn verse_map() -> tempfile::TempDir {
         let map = tempfile::tempdir().unwrap();
+        maak_datamap(map.path()).unwrap();
+        map
+    }
+
+    fn opslagfout_met<T: std::fmt::Debug>(r: Result<T, ExecuteError>, pad: &Path) {
+        match r {
+            Err(ExecuteError::OpslagFout(tekst)) => assert!(tekst.contains(&pad.display().to_string()), "{tekst}"),
+            andere => panic!("verwacht OpslagFout, kreeg {andere:?}"),
+        }
+    }
+
+    fn map_met_record() -> tempfile::TempDir {
+        let map = verse_map();
         Grendel::neem(map.path()).unwrap().schrijf(&nep_record()).unwrap();
         map
     }
@@ -514,7 +574,7 @@ mod tests {
     // er al, met rechten 600, en is er geen tijdelijk bestand meer.
     #[test]
     fn openstaand_record_staat_op_schijf_voor_het_versturen() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let gezien = Arc::new(Mutex::new(None));
         let (pad, waarneming) = (map.path().to_path_buf(), gezien.clone());
         let server = node(move |m| {
@@ -561,7 +621,7 @@ mod tests {
     #[test]
     fn openstaand_schrijffout_verstuurt_niets() {
         // De plek van het tijdelijke bestand is bezet door een volle map.
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         fs::create_dir_all(map.path().join(TIJDELIJK_BESTAND).join("bezet")).unwrap();
         let server = node_met_status(status("finalized", None));
         match voer(map.path(), &server) {
@@ -583,7 +643,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn openstaand_fsync_fout_van_de_map_verstuurt_niets() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let server = node_met_status(status("finalized", None));
         rechten(map.path(), 0o300);
         let als_root = File::open(map.path()).is_ok();
@@ -602,7 +662,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn openstaand_wissen_mislukt_na_succes_blijft_succes_en_blokkeert() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let pad = map.path().to_path_buf();
         let server = node(move |m| match m {
             "getSignatureStatuses" => {
@@ -639,7 +699,7 @@ mod tests {
     // B2. Herstart: niets in het geheugen, zelfde map. Geen enkel verzoek.
     #[test]
     fn openstaand_na_onbekend_blijft_geblokkeerd_ook_na_herstart() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let server = node_met_status(json!([null]));
         assert!(matches!(voer(map.path(), &server), Err(ExecuteError::BevestigingOnbekend(_))));
         assert_eq!(keer(&server, "sendTransaction"), 1);
@@ -648,7 +708,7 @@ mod tests {
         assert!(tekst.lines().any(|r| r == eigen()), "{tekst}");
         assert!(na_herstart.verzoeken().is_empty());
         assert_eq!(
-            info(map.path()),
+            info(map.path()).unwrap(),
             OpenstaandInfo::Openstaand {
                 handtekening: eigen(),
                 wallet: WALLET.to_string(),
@@ -672,9 +732,9 @@ mod tests {
     // Crash vóór het hernoemen: er is niets verstuurd en niets blokkeert.
     #[test]
     fn openstaand_restant_van_tijdelijk_bestand_blokkeert_niet() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         fs::write(map.path().join(TIJDELIJK_BESTAND), "half rec").unwrap();
-        assert_eq!(info(map.path()), OpenstaandInfo::Geen);
+        assert_eq!(info(map.path()).unwrap(), OpenstaandInfo::Geen);
         let server = node_met_status(json!([null]));
         assert!(matches!(voer(map.path(), &server), Err(ExecuteError::BevestigingOnbekend(_))));
         assert_eq!(record_op_schijf(map.path()).handtekening, eigen());
@@ -683,7 +743,7 @@ mod tests {
     // B2. Acht aanroepen tegelijk op dezelfde map: één verzending.
     #[test]
     fn openstaand_gelijktijdige_aanroepen_versturen_een_keer() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let server = node_met_status(json!([null]));
         let start = std::sync::Barrier::new(8);
         let uitslagen: Vec<_> = std::thread::scope(|s| {
@@ -709,7 +769,7 @@ mod tests {
     // Tijdens een uitvoering kan niemand het record weghalen of controleren.
     #[test]
     fn openstaand_grendel_blijft_dicht_tijdens_de_uitvoering() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let pogingen = Arc::new(Mutex::new(Vec::new()));
         let (pad, logboek) = (map.path().to_path_buf(), pogingen.clone());
         let server = node(move |m| {
@@ -742,7 +802,7 @@ mod tests {
     // grendel niet vast nadat hij is losgelaten.
     #[test]
     fn openstaand_grendel_is_direct_vrij_ondanks_een_kopie_van_de_handle() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let grendel = Grendel::neem(map.path()).unwrap();
         let _kopie = grendel.bestand.try_clone().unwrap();
         geblokkeerd(Grendel::neem(map.path()).map(|_| ()));
@@ -754,7 +814,7 @@ mod tests {
     // Wordt het eerste hard gestopt, dan is de grendel vanzelf weer vrij.
     #[test]
     fn openstaand_grendel_geldt_tussen_processen_en_valt_vrij_na_een_crash() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         let mut kind = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "openstaand::tests::openstaand_hulpproces_houdt_de_grendel"])
             .env("OPENSTAAND_TESTMAP", map.path())
@@ -811,23 +871,23 @@ mod tests {
         ];
         gevallen.push([tekst.as_bytes(), &vec![b' '; 5000]].concat());
         for inhoud in gevallen {
-            let map = tempfile::tempdir().unwrap();
+            let map = verse_map();
             fs::write(map.path().join(RECORDBESTAND), &inhoud).unwrap();
             let naam = String::from_utf8_lossy(&inhoud[..inhoud.len().min(400)]).to_string();
             let server = node_met_status(status("finalized", None));
             geblokkeerd(voer(map.path(), &server));
             geblokkeerd(controleer(map.path(), || client_voor_url(server.url.clone())));
             assert!(server.verzoeken().is_empty(), "{naam}");
-            assert!(matches!(info(map.path()), OpenstaandInfo::Onleesbaar { .. }), "{naam}");
+            assert!(matches!(info(map.path()), Ok(OpenstaandInfo::Onleesbaar { .. })), "{naam}");
             assert_eq!(fs::read(map.path().join(RECORDBESTAND)).unwrap(), inhoud, "ongewijzigd laten");
         }
         // Geen gewoon bestand: een map, en een koppeling naar niets.
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         fs::create_dir(map.path().join(RECORDBESTAND)).unwrap();
         geblokkeerd(voer(map.path(), &node_met_status(json!([null]))));
         #[cfg(unix)]
         {
-            let map = tempfile::tempdir().unwrap();
+            let map = verse_map();
             std::os::unix::fs::symlink("bestaat-niet", map.path().join(RECORDBESTAND)).unwrap();
             geblokkeerd(voer(map.path(), &node_met_status(json!([null]))));
         }
@@ -838,13 +898,168 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn openstaand_named_pipe_blokkeert_zonder_te_hangen() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         assert!(std::process::Command::new("mkfifo").arg(map.path().join(RECORDBESTAND)).status().unwrap().success());
         let (zender, ontvanger) = std::sync::mpsc::channel();
         let pad = map.path().to_path_buf();
         std::thread::spawn(move || zender.send(lees(&pad)));
         let stand = ontvanger.recv_timeout(Duration::from_secs(5)).expect("lees() blijft hangen");
         assert!(matches!(stand, Stand::Onleesbaar(_)), "{stand:?}");
+    }
+
+    // De datamap verdwijnt terwijl de app draait, met het record erin: alles
+    // weigert, met het pad, en niets maakt de map opnieuw aan. Ook niet als iets
+    // anders (WebKit gebruikt dezelfde map) hem daarna leeg terugzet.
+    #[test]
+    fn openstaand_verdwenen_datamap_verstuurt_niets() {
+        let ouder = tempfile::tempdir().unwrap();
+        let map = ouder.path().join("a").join("datamap");
+        maak_datamap(&map).unwrap();
+        Grendel::neem(&map).unwrap().schrijf(&nep_record()).unwrap();
+        let server = node_met_status(status("finalized", None));
+        let weigert_alles = || {
+            opslagfout_met(voer(&map, &server), &map);
+            opslagfout_met(controleer(&map, || client_voor_url(server.url.clone())), &map);
+            opslagfout_met(geef_vrij(&map, &eigen()[..8]), &map);
+            opslagfout_met(info(&map), &map);
+            assert!(server.verzoeken().is_empty());
+        };
+        fs::remove_dir_all(&map).unwrap();
+        weigert_alles();
+        assert!(!map.exists(), "de map is opnieuw aangemaakt");
+        fs::create_dir(&map).unwrap();
+        weigert_alles();
+        assert_eq!(fs::read_dir(&map).unwrap().count(), 0);
+        // Pas een nieuwe start maakt hem weer bruikbaar.
+        maak_datamap(&map).unwrap();
+        assert_eq!(voer(&map, &server).unwrap(), eigen());
+    }
+
+    // Verdwijnt hij halverwege een uitvoering, dan wordt er ook niet verstuurd.
+    #[test]
+    fn openstaand_datamap_verdwijnt_tijdens_de_uitvoering() {
+        let map = verse_map();
+        let pad = map.path().to_path_buf();
+        let server = node(move |m| {
+            if m == "getLatestBlockhash" {
+                fs::remove_dir_all(&pad).unwrap();
+            }
+            verzenden(m)
+        });
+        assert!(matches!(voer(map.path(), &server), Err(ExecuteError::OpslagFout(_))));
+        assert_eq!(server.verzoeken(), ["getBalance", "getLatestBlockhash"]);
+        assert!(!map.path().exists());
+    }
+
+    // Opnieuw starten laat een bestaand record staan.
+    #[test]
+    fn openstaand_starten_laat_het_record_staan() {
+        let map = map_met_record();
+        let voor = record_op_schijf(map.path());
+        maak_datamap(map.path()).unwrap();
+        assert_eq!(record_op_schijf(map.path()), voor);
+    }
+
+    // De map wordt op precies één plek aangemaakt, en die draait bij het starten.
+    #[test]
+    fn openstaand_brontest_datamap_alleen_bij_het_starten() {
+        let productie = |bron: &'static str| bron.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let bronnen = [include_str!("openstaand.rs"), include_str!("fee_payer.rs"), include_str!("execute.rs"), include_str!("lib.rs")];
+        let alles = bronnen.map(productie).concat();
+        for (tekst, keer) in [("create_dir", 1), (".create(true)", 0), ("maak_datamap(", 2), ("bij_start(", 2)] {
+            assert_eq!(alles.matches(tekst).count(), keer, "{tekst}");
+        }
+        let lib = include_str!("lib.rs");
+        let begin = lib.find(".setup(|app| {").expect("geen setup");
+        assert!(lib[begin..].lines().take(3).any(|r| r.trim() == "openstaand::bij_start(app.handle());"));
+    }
+
+    // Een record zonder leesrecht is geen "geen record". Twee leesplekken: het
+    // bestand zelf (fs::read) en het opvragen van de gegevens (symlink_metadata,
+    // dat faalt als de map geen zoekrecht heeft).
+    #[cfg(unix)]
+    #[test]
+    fn openstaand_record_zonder_leesrecht_blokkeert() {
+        let map = map_met_record();
+        let pad = map.path().join(RECORDBESTAND);
+        rechten(&pad, 0o000);
+        if fs::read(&pad).is_ok() {
+            return; // root mag altijd lezen; dan valt er niets te testen
+        }
+        let server = node_met_status(status("finalized", None));
+        geblokkeerd(voer(map.path(), &server));
+        geblokkeerd(controleer(map.path(), || client_voor_url(server.url.clone())));
+        assert!(server.verzoeken().is_empty());
+        assert!(matches!(info(map.path()), Ok(OpenstaandInfo::Onleesbaar { .. })));
+        geblokkeerd(geef_vrij(map.path(), &eigen()[..8]));
+        rechten(&pad, 0o600);
+        assert_eq!(record_op_schijf(map.path()).handtekening, eigen());
+
+        rechten(map.path(), 0o600);
+        let (stand, getoond, uitslag) = (lees(map.path()), info(map.path()), voer(map.path(), &server));
+        rechten(map.path(), 0o700);
+        assert!(matches!(stand, Stand::Onleesbaar(_)), "{stand:?}");
+        assert!(matches!(getoond, Ok(OpenstaandInfo::Onleesbaar { .. })), "{getoond:?}");
+        assert!(uitslag.is_err());
+        assert!(server.verzoeken().is_empty());
+    }
+
+    // Het kindproces van de test hieronder; zonder die variabele doet dit niets.
+    #[test]
+    fn openstaand_hulpproces_neemt_een_vreemde_grendel() {
+        let Some(map) = std::env::var_os("OPENSTAAND_GRENDELMAP").map(PathBuf::from) else { return };
+        let start = maak_datamap(&map).is_ok();
+        let uitslag = match Grendel::neem(&map) {
+            Err(ExecuteError::OpslagFout(tekst)) => tekst,
+            andere => format!("onverwacht: {:?}", andere.map(|_| "grendel genomen")),
+        };
+        fs::write(map.join("uitslag"), format!("{start} {uitslag}")).unwrap();
+    }
+
+    // Geen gewoon bestand op de plek van de grendel: een fout met het pad. In
+    // een eigen proces met een tijdsgrens van buitenaf, want openen van een named
+    // pipe om te schrijven wacht op een lezer.
+    #[cfg(unix)]
+    #[test]
+    fn openstaand_vreemde_grendel_geeft_een_fout_zonder_te_hangen() {
+        use std::os::unix::fs::symlink;
+        type Maak = fn(&Path);
+        let gevallen: [(&str, Maak); 4] = [
+            ("named pipe", |p| assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success())),
+            ("map", |p| fs::create_dir(p).unwrap()),
+            ("symlink naar een bestand", |p| {
+                fs::write(p.with_file_name("doel"), "").unwrap();
+                symlink("doel", p).unwrap();
+            }),
+            ("symlink naar niets", |p| symlink("bestaat-niet", p).unwrap()),
+        ];
+        let mut fouten = Vec::new();
+        for (naam, maak) in gevallen {
+            let map = tempfile::tempdir().unwrap();
+            let pad = map.path().join(GRENDELBESTAND);
+            maak(&pad);
+            let mut kind = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "openstaand::tests::openstaand_hulpproces_neemt_een_vreemde_grendel"])
+                .env("OPENSTAAND_GRENDELMAP", map.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let begin = std::time::Instant::now();
+            while kind.try_wait().unwrap().is_none() && begin.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let hangt = kind.try_wait().unwrap().is_none();
+            let _ = kind.kill();
+            kind.wait().unwrap();
+            let uitslag = fs::read_to_string(map.path().join("uitslag")).unwrap_or_default();
+            if map.path().join("bestaat-niet").exists() {
+                fouten.push(format!("{naam}: door de symlink heen aangemaakt"));
+            }
+            if hangt || !uitslag.starts_with(&format!("true {}", pad.display())) || !uitslag.contains("geen gewoon bestand") {
+                fouten.push(format!("{naam}: hangt={hangt}, uitslag={uitslag:?}"));
+            }
+        }
+        assert!(fouten.is_empty(), "{fouten:#?}");
     }
 
     // B3. Elke uitkomst van versturen en bevestigen, en wat er met het record
@@ -878,7 +1093,7 @@ mod tests {
             ),
         ];
         for (naam, verstuur, status, soort, blijft) in gevallen {
-            let map = tempfile::tempdir().unwrap();
+            let map = verse_map();
             let server = node(move |m| match m {
                 "sendTransaction" => verstuur.clone(),
                 "getSignatureStatuses" => status.clone(),
@@ -895,7 +1110,7 @@ mod tests {
     #[test]
     fn openstaand_fout_voor_het_versturen_laat_geen_record_achter() {
         for faalt in ["getBalance", "getLatestBlockhash"] {
-            let map = tempfile::tempdir().unwrap();
+            let map = verse_map();
             let server = node(move |m| if m == faalt { fout(-32603) } else { verzenden(m) });
             assert!(matches!(voer(map.path(), &server), Err(ExecuteError::RpcError(_))));
             assert_eq!((lees(map.path()), keer(&server, "sendTransaction")), (Stand::Geen, 0), "{faalt}");
@@ -1115,7 +1330,7 @@ mod tests {
 
     #[test]
     fn openstaand_vrijgeven_van_onleesbaar_record_eist_het_woord() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         fs::write(map.path().join(RECORDBESTAND), "kapot").unwrap();
         for bevestiging in ["", "vrijgeven", "VRIJGEVE", "VRIJGEVEN ", &eigen()[..8]] {
             geblokkeerd(geef_vrij(map.path(), bevestiging));
@@ -1128,7 +1343,7 @@ mod tests {
     // Lukt het wissen niet, dan is dat een fout en geen "klaar".
     #[test]
     fn openstaand_wissen_mislukt_is_een_fout() {
-        let map = tempfile::tempdir().unwrap();
+        let map = verse_map();
         fs::create_dir_all(map.path().join(RECORDBESTAND).join("bezet")).unwrap();
         assert!(matches!(geef_vrij(map.path(), VRIJGAVETEKST), Err(ExecuteError::OpslagFout(_))));
         assert!(matches!(lees(map.path()), Stand::Onleesbaar(_)));

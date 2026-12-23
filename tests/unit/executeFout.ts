@@ -1,5 +1,5 @@
 import { assert } from "chai";
-import { EXECUTE_GEBLOKKEERD_TEKST, executeFoutRegels } from "../../desktop/src/executeFout";
+import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_STAND_ONBEKEND_TEKST, executeFoutRegels } from "../../desktop/src/executeFout";
 
 /**
  * STATUS.md sectie 206: weergave van een fout uit execute_action
@@ -30,6 +30,13 @@ describe("executeFoutRegels (desktop, §206, §207)", () => {
     assert.match(EXECUTE_GEBLOKKEERD_TEKST, /ook na herstarten/);
     assert.match(EXECUTE_GEBLOKKEERD_TEKST, /Status controleren/);
     assert.notInclude(w.join("\n"), "FOUT bij execute_action");
+  });
+
+  it("is de stand onbekend, dan zegt de tekst niet dat er een transactie openstaat", () => {
+    assert.match(EXECUTE_STAND_ONBEKEND_TEKST, /^Execute staat uit: /);
+    assert.match(EXECUTE_STAND_ONBEKEND_TEKST, /niet bekend of/);
+    assert.match(EXECUTE_STAND_ONBEKEND_TEKST, /Status controleren/);
+    assert.notMatch(EXECUTE_STAND_ONBEKEND_TEKST, /er staat een transactie open|mogelijk al uitgevoerd/);
   });
 
   it("andere fouten blijven zoals voorheen", () => {

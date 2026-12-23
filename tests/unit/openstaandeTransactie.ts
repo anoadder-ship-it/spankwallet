@@ -2,7 +2,7 @@ import { assert } from "chai";
 import * as fs from "fs";
 import * as path from "path";
 import { JSDOM } from "jsdom";
-import { EXECUTE_GEBLOKKEERD_TEKST } from "../../desktop/src/executeFout";
+import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST, EXECUTE_STAND_ONBEKEND_TEKST } from "../../desktop/src/executeFout";
 
 /**
  * STATUS.md sectie 207: de openstaande transactie in de interface, met de echte
@@ -33,12 +33,27 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
   const uitvoer = () => el("output").textContent!;
   const aantal = (cmd: string) => aanroepen.filter((a) => a.cmd === cmd).length;
 
+  const lees = (...delen: string[]) => fs.readFileSync(path.join(process.cwd(), "desktop", ...delen), "utf8");
+  // De echte pagina met de echte stylesheet, zonder script.
+  const pagina = () =>
+    lees("index.html")
+      .replace(/<script[^>]*><\/script>/, "")
+      .replace(/<link[^>]*>/, () => `<style>${lees("src", "styles.css")}</style>`);
+  // Het element met alles eromheen, en de berekende stijl.
+  const metOuders = (id: string) => {
+    const lijst: { e: HTMLElement; stijl: CSSStyleDeclaration }[] = [];
+    for (let e: HTMLElement | null = el(id); e; e = e.parentElement)
+      lijst.push({ e, stijl: doc.defaultView!.getComputedStyle(e) });
+    return lijst;
+  };
+  const zichtbaar = (id: string) =>
+    metOuders(id).every(
+      ({ e, stijl }) => !e.hidden && stijl.display !== "none" && stijl.visibility !== "hidden" && stijl.opacity !== "0"
+    );
+
   // Laadt de pagina opnieuw: verse module, zelfde `stand`.
   const laad = async (registreer = true) => {
-    const html = fs
-      .readFileSync(path.join(process.cwd(), "desktop", "index.html"), "utf8")
-      .replace(/<script[^>]*><\/script>/, "")
-      .replace(/<link[^>]*>/, "");
+    const html = pagina();
     const w = new JSDOM(html, { url: "http://tauri.localhost/" }).window as any;
     doc = w.document;
     w.prompt = () => "0000";
@@ -86,6 +101,78 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
     };
   });
 
+  it("index.html zonder script: Execute uit, paneel en vrijgave verborgen, invoerveld leeg", () => {
+    doc = new JSDOM(pagina()).window.document;
+    assert.isTrue(knop("execute-btn").disabled);
+    assert.isTrue(el("openstaand").hidden);
+    assert.isTrue(el("openstaand-vrijgeven").hidden);
+    assert.strictEqual(el<HTMLInputElement>("openstaand-invoer").value, "");
+  });
+
+  it("de handtekening is te selecteren en te kopiëren", async () => {
+    stand = OPEN;
+    await laad();
+    assert.isTrue(zichtbaar("openstaand-handtekening"));
+    assert.strictEqual(el("openstaand-handtekening").tagName, "PRE");
+    for (const { e, stijl } of metOuders("openstaand-handtekening")) {
+      for (const eigenschap of ["user-select", "-webkit-user-select"])
+        assert.notInclude(["none", "all"], stijl.getPropertyValue(eigenschap), `${eigenschap} op ${e.tagName}#${e.id}`);
+      assert.notStrictEqual(stijl.getPropertyValue("pointer-events"), "none", `${e.tagName}#${e.id}`);
+      assert.isFalse(e.hasAttribute("inert"), `${e.tagName}#${e.id}`);
+      assert.isFalse(e.hasAttribute("onselectstart"), `${e.tagName}#${e.id}`);
+    }
+  });
+
+  it("wallet en datum van de openstaande transactie staan in het paneel", async () => {
+    stand = OPEN;
+    await laad();
+    assert.isTrue(zichtbaar("openstaand-tekst"));
+    assert.include(el("openstaand-tekst").textContent!, "NepWallet111");
+    // 1.766.400.000 s is 22 december 2025, 10:40 UTC.
+    assert.include(el("openstaand-tekst").textContent!, "22-12-2025");
+  });
+
+  it("de statusknop is zichtbaar en bruikbaar bij elke stand behalve 'geen'", async () => {
+    for (const s of [OPEN, { soort: "onleesbaar", reden: "nep" }, { soort: "anders" }]) {
+      stand = s;
+      await laad();
+      assert.isTrue(zichtbaar("openstaand-status-btn"), s.soort);
+      assert.isFalse(knop("openstaand-status-btn").disabled, s.soort);
+      assert.strictEqual(knop("openstaand-status-btn").textContent, "Status controleren");
+    }
+  });
+
+  it("de app vult het invoerveld nooit zelf in", async () => {
+    const leeg = (wanneer: string) => {
+      const invoer = el<HTMLInputElement>("openstaand-invoer");
+      assert.deepEqual([invoer.value, invoer.defaultValue, invoer.placeholder], ["", "", ""], wanneer);
+    };
+    antwoorden.geef_openstaande_transactie_vrij = () => {
+      throw { kind: "Geblokkeerd", message: "Niet vrijgegeven: nep" };
+    };
+    antwoorden.controleer_openstaande_transactie = () => ({ uitkomst: "onbekend", melding: "nep" });
+    for (const s of [OPEN, { soort: "onleesbaar", reden: "nep" }]) {
+      stand = s;
+      await laad();
+      leeg("na het laden");
+      el("openstaand-invoer").focus();
+      el("openstaand-invoer").click();
+      leeg("na focus en klik");
+      knop("openstaand-status-btn").click();
+      await rust();
+      leeg("na een statuscontrole");
+      knop("openstaand-vrijgeven-btn").click();
+      leeg("direct na vrijgeven");
+      await rust();
+      leeg("na een geweigerde vrijgave");
+    }
+    // Zonder te typen gaat er niets anders dan een lege tekst naar Rust.
+    assert.deepEqual(
+      aanroepen.filter((a) => a.cmd === "geef_openstaande_transactie_vrij").map((a) => a.args),
+      [{ bevestiging: "" }, { bevestiging: "" }]
+    );
+  });
+
   it("zonder openstaande transactie: geen paneel, Execute aan na registratie", async () => {
     await laad();
     assert.isTrue(el("openstaand").hidden);
@@ -127,6 +214,19 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
     await voerUit();
     assert.strictEqual(aantal("execute_action"), 1);
     assert.isTrue(knop("execute-btn").disabled, "stand nog niet bekend");
+    // Het slot zelf, niet alleen de knop: registreren werkt de knop bij met de
+    // oude stand ("geen"), en een klik mag niets starten.
+    knop("register-passkey-btn").click();
+    await rust();
+    assert.isTrue(knop("execute-btn").disabled, "registreren zet hem niet aan");
+    knop("execute-btn").disabled = false;
+    knop("execute-btn").click();
+    knop("openstaand-status-btn").disabled = false;
+    knop("openstaand-status-btn").click();
+    await rust();
+    assert.include(uitvoer(), EXECUTE_LOOPT_TEKST);
+    assert.isNull(doc.getElementById("preview-confirm-btn"), "geen nieuwe kaart");
+    assert.strictEqual(aantal("controleer_openstaande_transactie"), 0);
     klaar(OPEN);
     await rust();
     assert.isTrue(knop("execute-btn").disabled);
@@ -161,12 +261,46 @@ describe("main.ts (desktop): openstaande transactie (§207)", () => {
       knop("execute-btn").disabled = false;
       knop("execute-btn").click();
       await rust();
-      assert.include(uitvoer(), EXECUTE_GEBLOKKEERD_TEKST);
+      assert.include(uitvoer(), EXECUTE_STAND_ONBEKEND_TEKST);
+      assert.notInclude(uitvoer(), "er staat een transactie open");
     }
     assert.isFalse(el("openstaand").hidden);
     assert.include(el("openstaand-tekst").textContent!, "nepfout");
     assert.isTrue(el("openstaand-vrijgeven").hidden, "niets om vrij te geven");
     assert.strictEqual(aantal("prepare_execute_challenge"), 0);
+  });
+
+  it("met een echte openstaande transactie zegt de weigering dat ook", async () => {
+    for (const s of [OPEN, { soort: "onleesbaar", reden: "nep" }]) {
+      stand = s;
+      await laad();
+      knop("execute-btn").disabled = false;
+      knop("execute-btn").click();
+      await rust();
+      assert.include(uitvoer(), EXECUTE_GEBLOKKEERD_TEKST);
+      assert.notInclude(uitvoer(), EXECUTE_STAND_ONBEKEND_TEKST);
+    }
+  });
+
+  it("na een statuscontrole blijft alles op slot tot Rust de nieuwe stand gaf", async () => {
+    stand = OPEN;
+    await laad();
+    antwoorden.controleer_openstaande_transactie = () => ({ uitkomst: "nietUitgevoerd", melding: "nep" });
+    let klaar!: (v: unknown) => void;
+    antwoorden.openstaande_transactie = () => new Promise((r) => (klaar = r));
+    knop("openstaand-status-btn").click();
+    await rust();
+    for (const id of ["execute-btn", "openstaand-status-btn", "openstaand-vrijgeven-btn"]) {
+      assert.isTrue(knop(id).disabled, id);
+      knop(id).disabled = false;
+      knop(id).click();
+    }
+    await rust();
+    assert.strictEqual(aantal("controleer_openstaande_transactie"), 1);
+    assert.strictEqual(aantal("geef_openstaande_transactie_vrij"), 0);
+    klaar(GEEN);
+    await rust();
+    assert.isFalse(knop("execute-btn").disabled);
   });
 
   it("status controleren: melding getoond; Execute pas aan als Rust 'geen' zegt", async () => {

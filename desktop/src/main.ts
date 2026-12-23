@@ -4,7 +4,12 @@ import { showExecutePreview } from "./executePreview";
 import { runExecuteAction } from "./executeAction";
 import { showFeePayerSetupCard } from "./feePayerSetupCard";
 import { showFeePayerUnlockCard } from "./feePayerUnlockCard";
-import { EXECUTE_GEBLOKKEERD_TEKST, EXECUTE_LOOPT_TEKST, executeFoutRegels } from "./executeFout";
+import {
+  EXECUTE_GEBLOKKEERD_TEKST,
+  EXECUTE_LOOPT_TEKST,
+  EXECUTE_STAND_ONBEKEND_TEKST,
+  executeFoutRegels,
+} from "./executeFout";
 import {
   controleerStatus,
   geefVrij,
@@ -30,6 +35,7 @@ let executeLoopt = false;
 // Waarom Execute nu niet mag, of null als het mag.
 function executeWeigering(): string | null {
   if (executeLoopt) return EXECUTE_LOOPT_TEKST;
+  if (openstaand.soort === "onbekend") return EXECUTE_STAND_ONBEKEND_TEKST;
   if (openstaand.soort !== "geen") return EXECUTE_GEBLOKKEERD_TEKST;
   return null;
 }

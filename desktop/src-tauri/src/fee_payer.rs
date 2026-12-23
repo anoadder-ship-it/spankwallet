@@ -111,12 +111,10 @@ fn load_or_create_salt(path: &Path) -> Result<Vec<u8>, FeePayerError> {
     if path.exists() {
         fs::read(path).map_err(|e| FeePayerError::Io(e.to_string()))
     } else {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| FeePayerError::Io(e.to_string()))?;
-        }
+        // De map maakt alleen openstaand::bij_start aan (§207).
         let mut salt = vec![0u8; SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
-        fs::write(path, &salt).map_err(|e| FeePayerError::Io(e.to_string()))?;
+        fs::write(path, &salt).map_err(|e| FeePayerError::Io(format!("{} niet te schrijven: {e}", path.display())))?;
         Ok(salt)
     }
 }
@@ -292,6 +290,20 @@ pub fn sign_with_fee_payer(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    // §207: de datamap ontstaat alleen bij het starten (openstaand.rs). Een
+    // verdwenen map terugzetten zou de blokkade ongemerkt opheffen.
+    #[test]
+    fn salt_maakt_een_verdwenen_datamap_niet_opnieuw_aan() {
+        let ouder = tempfile::tempdir().unwrap();
+        let map = ouder.path().join("datamap");
+        let pad = map.join(SALT_FILE);
+        match load_or_create_salt(&pad) {
+            Err(FeePayerError::Io(tekst)) => assert!(tekst.contains(&pad.display().to_string()), "{tekst}"),
+            andere => panic!("verwacht Io, kreeg {andere:?}"),
+        }
+        assert!(!map.exists());
+    }
 
     /// Bewijst het volledige rondje zonder Tauri AppHandle/State nodig te
     /// hebben (die zijn alleen dunne wrappers rond deze logica): aanmaken +

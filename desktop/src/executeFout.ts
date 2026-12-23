@@ -16,6 +16,11 @@ export const EXECUTE_GEBLOKKEERD_TEKST =
   "Execute staat uit: er staat een transactie open die mogelijk al uitgevoerd is. " +
   "De app bewaart hem, ook na herstarten. Klik op 'Status controleren'.";
 
+/** Rust gaf (nog) geen bruikbaar antwoord: dan is niet bekend of er iets openstaat. */
+export const EXECUTE_STAND_ONBEKEND_TEKST =
+  "Execute staat uit: het is niet bekend of er nog een transactie openstaat. " +
+  "Klik op 'Status controleren' om het opnieuw te vragen.";
+
 export const EXECUTE_LOOPT_TEKST =
   "Er loopt al een uitvoering. Wacht op het resultaat; deze goedkeuring is niet gebruikt.";
 

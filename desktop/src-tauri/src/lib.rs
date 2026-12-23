@@ -11,6 +11,10 @@ mod secp256r1;
 pub fn run() {
     tauri::Builder::default()
         .manage(fee_payer::FeePayerState::default())
+        .setup(|app| {
+            openstaand::bij_start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             fee_payer::setup_fee_payer,
             fee_payer::unlock_fee_payer,

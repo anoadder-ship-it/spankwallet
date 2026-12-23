@@ -106,6 +106,42 @@ fn derive_passkeys_pda(wallet_pda: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"passkeys", wallet_pda.as_ref()], &SPANKWALLET_PROGRAM_ID).0
 }
 
+fn derive_spend_window_pda(wallet_pda: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"spend_window", wallet_pda.as_ref()], &SPANKWALLET_PROGRAM_ID).0
+}
+
+// §208: de execute-instructie, los van netwerk en ondertekening zodat hij te
+// vergelijken is met de browser-client en met struct Execute in
+// programs/spankwallet/src/instructions.rs. Volgorde en schrijfbaar volgen die
+// struct. spend_window gaat altijd mee, ook als het account niet bestaat.
+fn build_execute_instruction(
+    wallet: &Pubkey,
+    recipient: &Pubkey,
+    amount_lamports: u64,
+    action_nonce: u64,
+    client_data_json: &[u8],
+) -> Instruction {
+    let mut data = Vec::with_capacity(8 + 8 + 8 + 4 + client_data_json.len());
+    data.extend_from_slice(&EXECUTE_DISCRIMINATOR);
+    data.extend_from_slice(&amount_lamports.to_le_bytes());
+    data.extend_from_slice(&action_nonce_le_bytes(action_nonce));
+    data.extend_from_slice(&(client_data_json.len() as u32).to_le_bytes());
+    data.extend_from_slice(client_data_json);
+
+    Instruction {
+        program_id: SPANKWALLET_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(*wallet, false),
+            AccountMeta::new(derive_vault_pda(wallet), false),
+            AccountMeta::new(derive_spend_window_pda(wallet), false),
+            AccountMeta::new(*recipient, false),
+            AccountMeta::new_readonly(derive_passkeys_pda(wallet), false),
+            AccountMeta::new_readonly(sysvar::instructions::ID, false),
+        ],
+        data,
+    }
+}
+
 fn parse_pubkey(label: &str, value: &str) -> Result<Pubkey, ExecuteError> {
     Pubkey::from_str(value).map_err(|_| ExecuteError::InvalidPubkey(format!("{label}: '{value}' is geen geldig Solana-adres")))
 }
@@ -234,8 +270,6 @@ pub(crate) fn voer_uit(
 
     let wallet_pubkey = parse_pubkey("wallet_pda", &input.wallet_pda)?;
     let recipient_pubkey = parse_pubkey("recipient", &input.recipient)?;
-    let vault_pubkey = derive_vault_pda(&wallet_pubkey);
-    let passkeys_pubkey = derive_passkeys_pda(&wallet_pubkey);
 
     let client_data_json = URL_SAFE_NO_PAD
         .decode(&input.client_data_json_b64url)
@@ -282,24 +316,13 @@ pub(crate) fn voer_uit(
     let raw_signature = der_signature_to_raw_low_s(&signature_der).map_err(ExecuteError::Internal)?;
     let secp256r1_ix = build_secp256r1_instruction(&passkey_compressed_pubkey, &signed_message, &raw_signature);
 
-    let mut execute_data = Vec::new();
-    execute_data.extend_from_slice(&EXECUTE_DISCRIMINATOR);
-    execute_data.extend_from_slice(&input.amount_lamports.to_le_bytes());
-    execute_data.extend_from_slice(&action_nonce_le_bytes(input.action_nonce));
-    execute_data.extend_from_slice(&(client_data_json.len() as u32).to_le_bytes());
-    execute_data.extend_from_slice(&client_data_json);
-
-    let execute_ix = Instruction {
-        program_id: SPANKWALLET_PROGRAM_ID,
-        accounts: vec![
-            AccountMeta::new(wallet_pubkey, false),
-            AccountMeta::new(vault_pubkey, false),
-            AccountMeta::new(recipient_pubkey, false),
-            AccountMeta::new_readonly(passkeys_pubkey, false),
-            AccountMeta::new_readonly(sysvar::instructions::ID, false),
-        ],
-        data: execute_data,
-    };
+    let execute_ix = build_execute_instruction(
+        &wallet_pubkey,
+        &recipient_pubkey,
+        input.amount_lamports,
+        input.action_nonce,
+        &client_data_json,
+    );
 
     let fee_payer_pubkey_str = (betaler.adres)()?;
     let fee_payer_pubkey_parsed = parse_pubkey("fee_payer", &fee_payer_pubkey_str)?;
@@ -1385,5 +1408,214 @@ mod tests {
             assert!(r.is_ok(), "{r:?}");
             assert_eq!(v, ["sendTransaction", "getSignatureStatuses"]);
         }
+    }
+
+    // §208. Test A: referentievector uit het draaien van de browser-client
+    // (buildExecuteTransaction in client/src/execute.ts).
+    const BROWSERVECTOR: &str = include_str!("../testdata/execute_browser_client.json");
+    // Test B: de bron van het programma zelf.
+    const PROGRAMMABRON: &str = include_str!("../../../programs/spankwallet/src/instructions.rs");
+
+    // Programma, accounts (adres, ondertekenaar, schrijfbaar) en data.
+    type Ontleed = (Pubkey, Vec<(Pubkey, bool, bool)>, Vec<u8>);
+
+    fn sleutel(v: &Value) -> Pubkey {
+        Pubkey::from_str(v.as_str().unwrap()).unwrap()
+    }
+
+    fn uit_hex(v: &Value) -> Vec<u8> {
+        let tekst = v.as_str().unwrap();
+        (0..tekst.len()).step_by(2).map(|i| u8::from_str_radix(&tekst[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn getal(v: &Value) -> u64 {
+        v.as_str().unwrap().parse().unwrap()
+    }
+
+    fn metas(ix: &Instruction) -> Vec<(Pubkey, bool, bool)> {
+        ix.accounts.iter().map(|m| (m.pubkey, m.is_signer, m.is_writable)).collect()
+    }
+
+    // Leest een legacy-bericht zoals het op de draad gaat.
+    fn ontleed_bericht(bericht: &[u8]) -> Vec<Ontleed> {
+        fn neem<'a>(rest: &mut &'a [u8], n: usize) -> &'a [u8] {
+            let (kop, staart) = rest.split_at(n);
+            *rest = staart;
+            kop
+        }
+        fn lengte(rest: &mut &[u8]) -> usize {
+            let (mut waarde, mut schuif) = (0, 0);
+            loop {
+                let b = neem(rest, 1)[0] as usize;
+                waarde |= (b & 0x7f) << schuif;
+                if b & 0x80 == 0 {
+                    return waarde;
+                }
+                schuif += 7;
+            }
+        }
+        let mut rest = bericht;
+        let kop: Vec<usize> = neem(&mut rest, 3).iter().map(|b| *b as usize).collect();
+        let aantal = lengte(&mut rest);
+        let sleutels: Vec<Pubkey> = (0..aantal).map(|_| Pubkey::try_from(neem(&mut rest, 32)).unwrap()).collect();
+        neem(&mut rest, 32); // blockhash
+        let account = |i: usize| {
+            let ondertekenaar = i < kop[0];
+            let schrijfbaar = if ondertekenaar { i < kop[0] - kop[1] } else { i < aantal - kop[2] };
+            (sleutels[i], ondertekenaar, schrijfbaar)
+        };
+        let instructies = (0..lengte(&mut rest))
+            .map(|_| {
+                let programma = sleutels[neem(&mut rest, 1)[0] as usize];
+                let n = lengte(&mut rest);
+                let accounts = neem(&mut rest, n).iter().map(|i| account(*i as usize)).collect();
+                let n = lengte(&mut rest);
+                (programma, accounts, neem(&mut rest, n).to_vec())
+            })
+            .collect();
+        assert!(rest.is_empty());
+        instructies
+    }
+
+    // Handtekening, publieke sleutel en bericht, via de offsets gelezen zoals de
+    // precompile en het programma dat doen. De twee clients zetten sleutel en
+    // handtekening in een andere volgorde; dat mag.
+    fn secp_inhoud(data: &[u8]) -> [Vec<u8>; 3] {
+        let u16_op = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+        assert_eq!(data[..2], [1, 0]);
+        for index in [4, 8, 14] {
+            assert_eq!(u16_op(index), 0xffff, "gegevens horen in dezelfde instructie te staan");
+        }
+        let deel = |begin: usize, n: usize| data[begin..begin + n].to_vec();
+        [deel(u16_op(2), 64), deel(u16_op(6), 33), deel(u16_op(10), u16_op(12))]
+    }
+
+    #[test]
+    fn execute_instructie_gelijk_aan_browser_client() {
+        let vector: Value = serde_json::from_str(BROWSERVECTOR).unwrap();
+        let (invoer, verwacht) = (&vector["invoer"], &vector["instructies"][1]);
+        let client_data_json = URL_SAFE_NO_PAD.decode(invoer["client_data_json_b64url"].as_str().unwrap()).unwrap();
+        let ix = build_execute_instruction(
+            &sleutel(&invoer["wallet"]),
+            &sleutel(&invoer["ontvanger"]),
+            getal(&invoer["bedrag"]),
+            getal(&invoer["nonce"]),
+            &client_data_json,
+        );
+        let accounts: Vec<_> = verwacht["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (sleutel(&a["adres"]), a["ondertekenaar"].as_bool().unwrap(), a["schrijfbaar"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(accounts.len(), 6);
+        assert_eq!(ix.program_id, sleutel(&verwacht["programma"]));
+        assert_eq!(metas(&ix), accounts);
+        assert_eq!(ix.data, uit_hex(&verwacht["data_hex"]));
+    }
+
+    // Het hele pad: het bericht dat voer_uit laat ondertekenen, tegenover het
+    // bericht van de browser-client bij dezelfde invoer. Er wordt niets verstuurd:
+    // de nep-fee-payer weigert nadat het bericht is vastgelegd.
+    #[test]
+    fn execute_bericht_van_voer_uit_gelijk_aan_browser_client() {
+        let vector: Value = serde_json::from_str(BROWSERVECTOR).unwrap();
+        let invoer = &vector["invoer"];
+        let tekst = |naam: &str| invoer[naam].as_str().unwrap().to_string();
+        let map = tempfile::tempdir().unwrap();
+        std::fs::File::create(map.path().join("openstaande-transactie.lock")).unwrap();
+        let server = loopback::start(|methode, _, s| {
+            let waarde = match methode {
+                "getBalance" => json!(1_000_000),
+                "getLatestBlockhash" => {
+                    json!({ "blockhash": Pubkey::new_from_array([0x44; 32]).to_string(), "lastValidBlockHeight": 1 })
+                }
+                _ => return s.antwoord(&http_fout(json!({ "code": -32601, "message": "nep" }))),
+            };
+            s.antwoord(&http_result(json!({ "context": { "slot": 1 }, "value": waarde })));
+        });
+        let gezien = Mutex::new(None);
+        let betaler = Betaler {
+            adres: &|| Ok(tekst("betaler")),
+            onderteken: &|bericht| {
+                *gezien.lock().unwrap() = Some(bericht);
+                Err(FeePayerError::NotSetUp)
+            },
+        };
+        let input = ExecuteActionInput {
+            wallet_pda: tekst("wallet"),
+            recipient: tekst("ontvanger"),
+            amount_lamports: getal(&invoer["bedrag"]),
+            action_nonce: getal(&invoer["nonce"]),
+            client_data_json_b64url: tekst("client_data_json_b64url"),
+            authenticator_data_b64url: tekst("authenticator_data_b64url"),
+            signature_der_b64url: tekst("signature_der_b64url"),
+            passkey_compressed_pubkey_b64url: tekst("passkey_b64url"),
+        };
+        let uitkomst = voer_uit(map.path(), input, || client_voor_url(server.url.clone()), betaler, TESTTIJDEN);
+        assert!(matches!(uitkomst, Err(ExecuteError::FeePayerNotUnlocked)));
+        assert_eq!(keer_verstuurd(&server.verzoeken()), 0);
+
+        let bericht = gezien.into_inner().unwrap().expect("geen bericht aangeboden");
+        let (desktop, browser) = (ontleed_bericht(&bericht), ontleed_bericht(&uit_hex(&vector["bericht_hex"])));
+        assert_eq!((desktop.len(), browser.len()), (2, 2));
+        // De secp256r1-instructie staat direct voor execute: het programma leest
+        // de instructie met index huidige - 1.
+        assert_eq!((desktop[0].0, &desktop[0].1), (browser[0].0, &browser[0].1));
+        assert_eq!(secp_inhoud(&desktop[0].2), secp_inhoud(&browser[0].2));
+        assert_eq!(desktop[1], browser[1]);
+    }
+
+    // De velden van een Accounts-struct: naam, type en attributen, zonder
+    // commentaar.
+    fn accounts_velden(bron: &str, struct_naam: &str) -> Vec<(String, String, String)> {
+        let kop = format!("\npub struct {struct_naam}<'info> {{\n");
+        assert_eq!(bron.matches(&kop).count(), 1, "struct {struct_naam} niet precies een keer gevonden");
+        let lichaam = &bron[bron.find(&kop).unwrap() + kop.len()..];
+        let lichaam = &lichaam[..lichaam.find("\n}\n").unwrap()];
+        let (mut velden, mut attributen) = (Vec::new(), String::new());
+        for regel in lichaam.lines().map(|r| r.split("//").next().unwrap().trim()) {
+            match regel.strip_prefix("pub ").and_then(|r| r.split_once(": ")) {
+                Some((naam, soort)) => {
+                    velden.push((naam.to_string(), soort.trim_end_matches(',').to_string(), std::mem::take(&mut attributen)));
+                }
+                None => attributen.push_str(regel),
+            }
+        }
+        assert!(attributen.is_empty(), "niet gelezen: {attributen}");
+        velden
+    }
+
+    // Test B: volgorde, schrijfbaar, ondertekenaar en PDA-seeds uit struct
+    // Execute. Een nieuw, verwijderd of verplaatst veld maakt deze test rood.
+    #[test]
+    fn execute_accounts_gelijk_aan_struct_in_programma() {
+        let (wallet, ontvanger) = (Pubkey::new_from_array([0x11; 32]), Pubkey::new_from_array([0x22; 32]));
+        let verwacht: Vec<_> = accounts_velden(PROGRAMMABRON, "Execute")
+            .into_iter()
+            .map(|(naam, soort, attributen)| {
+                let adres = match naam.as_str() {
+                    "wallet" => wallet,
+                    "recipient" => ontvanger,
+                    "instructions_sysvar" => {
+                        assert!(attributen.contains("address = IX_SYSVAR_ID"), "{attributen}");
+                        sysvar::instructions::ID
+                    }
+                    _ => {
+                        let seed = attributen
+                            .split_once("seeds = [b\"")
+                            .and_then(|(_, r)| r.split_once("\", wallet.key().as_ref()]"))
+                            .unwrap_or_else(|| panic!("onbekend veld {naam}: {attributen}"))
+                            .0;
+                        Pubkey::find_program_address(&[seed.as_bytes(), wallet.as_ref()], &SPANKWALLET_PROGRAM_ID).0
+                    }
+                };
+                let schrijfbaar = attributen
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|woord| woord == "mut");
+                (adres, soort.starts_with("Signer"), schrijfbaar)
+            })
+            .collect();
+        assert_eq!(metas(&build_execute_instruction(&wallet, &ontvanger, 1, 2, b"{}")), verwacht);
     }
 }

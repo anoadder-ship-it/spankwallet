@@ -21277,3 +21277,69 @@ Tauri 2.11.5, niet gemeten. Logs staan buiten de repo in `~/spankwallet-b4h-bewi
 `src/executeFout.ts` en `src/openstaandeTransactie.ts` (nieuw); verder `tests/unit/executeFout.ts`,
 `tests/unit/executeWacht.ts`, `tests/unit/openstaandeTransactie.ts` (nieuw) en deze sectie. Na een onafhankelijke beoordeling
 commit Michel zelf.
+
+## 208. Ronde B-prime-5: de desktop-app stuurde bij `execute` een account te weinig (2026-12-23)
+
+**Samenvatting.** `struct Execute` in het programma verwacht zes accounts, de desktop-app stuurde er vijf: `spend_window`, op
+plek 3, ontbrak. Betalen vanuit de desktop-app kon daardoor niet werken. Dat is hersteld en er staan nu tests op. **Dit is uit
+de code afgeleid. Het is niet op devnet geprobeerd, de fout niet en het herstel ook niet.**
+
+Lokale sessie (Claude) op branch `tekstronde-2026-11`, vanaf HEAD `4700bf4`. Alleen nepgegevens, cargo alleen met `--offline`.
+
+### Sinds wanneer
+
+| datum | wat |
+|---|---|
+| 2026-08-18 | `70857fa`: `execute_action` in de desktop-app, met vijf accounts. Dat klopte toen met het programma |
+| 2026-09-02 | `ae59a94`: het programma krijgt `spend_window`. `bf302a1`, 20 seconden later, past de browser-client aan; de desktop-app niet |
+| 2026-09-20 | voorstel #13 uitgevoerd (§148): vanaf hier verwacht ook het programma op devnet zes accounts |
+
+Of een betaling vanuit de desktop-app vóór 2026-09-20 op devnet werkte, is ook nooit aangetoond. Verwacht gevolg van de fout:
+het programma weigert de transactie bij het inlezen van de accounts, dus er gaat geen geld verloren.
+
+### Waarom eerdere rondes het niet zagen
+
+- §133 meldt "elke levende aanroeper bijgewerkt", maar noemt alleen de browser-client en de tests. De desktop-app is vergeten.
+- §204 vergeleek de transactiebytes van de desktop-app met die van zichzelf, voor en na. Een fout die er al in zat, blijft dan gelijk.
+- §205 tot en met §207 gingen over lezen, versturen, bevestigen en bewaren, met een nepnode die de accounts niet bekijkt.
+- Er was wel een test tegen de browser-client, maar alleen voor de challenge. Elke ronde meldde dat de echte app niet gedraaid
+  was; dat was precies het gat.
+
+### Herstel en tests
+
+De instructie wordt nu gebouwd in een pure functie, `build_execute_instruction` (`execute.rs`), met `spend_window` op plek 3:
+PDA met seeds `"spend_window"` en het wallet-adres, schrijfbaar, geen ondertekenaar.
+
+- **Test A, tegen de browser-client.** De vector in `desktop/src-tauri/testdata/execute_browser_client.json` komt uit het draaien
+  van `buildExecuteTransaction` (`client/src/execute.ts`), met een nagemaakte connection en passkey. Vergeleken worden
+  programma-id, data en alle accounts met hun vlaggen. Een tweede test vergelijkt het bericht dat `voer_uit` laat ondertekenen
+  met dat van de browser-client, inclusief de secp256r1-instructie. Die is niet byte-gelijk: sleutel en handtekening staan in
+  een andere volgorde. De inhoud waar de offsets naar wijzen is wel gelijk.
+- **Test B, tegen het programma.** Leest `struct Execute` uit `programs/spankwallet/src/instructions.rs` en vergelijkt volgorde,
+  `mut`, ondertekenaar en PDA-seeds.
+- **Mutaties:** 12 in de desktop-app (waaronder weglaten, verwisselen, niet schrijfbaar, verkeerde seed) en 6 in een kopie van het
+  programma. Alle 18 rood; de ongewijzigde kopie groen.
+
+Verder nagelopen door de code te lezen: discriminator, argumenten, seeds, challenge, plaats van de nonce in het account en de
+secp256r1-instructie. Geen andere fout gevonden.
+
+| controle | uitkomst |
+|---|---|
+| `cargo test --locked --offline` | 119 geslaagd (was 116), gedraaid in twee delen: 118 en 1 |
+| `cargo check` | geen waarschuwingen |
+| `cargo clippy --all-targets` | alleen de 2 bekende in `fee_payer.rs` |
+| `cargo audit --no-fetch` | 2 kwetsbaarheden, 17 waarschuwingen; ongewijzigd |
+| `tsc --noEmit` in `desktop/` | 0 fouten |
+| `npm run test:unit` | 420 geslaagd (ongewijzigd) |
+
+`Cargo.toml` en `Cargo.lock` zijn ongewijzigd.
+
+### Niet bewezen, en open punten
+
+- Geen echte `execute` vanuit de desktop-app: niet op devnet, niet op een lokale validator, niet met een hardware-sleutel.
+- De vector is een momentopname. Verandert de browser-client, dan merkt test A dat niet. Het script staat niet in de repo.
+- Test B kijkt niet naar de argumenten van `execute` en niet naar andere instructies.
+- Er is geen CI: test B wordt alleen rood als iemand de desktop-tests draait na een wijziging in `programs/`.
+
+**Stand.** Niet gecommit. In de werkboom: `desktop/src-tauri/src/execute.rs`, `desktop/src-tauri/testdata/execute_browser_client.json`
+(nieuw) en deze sectie. Na een onafhankelijke beoordeling commit Michel zelf.

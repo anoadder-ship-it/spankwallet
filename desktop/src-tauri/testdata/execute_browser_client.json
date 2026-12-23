@@ -1,0 +1,58 @@
+{
+  "herkomst": "Uitvoer van buildExecuteTransaction (client/src/execute.ts), gedraaid met een nagemaakte connection en passkey; alleen nepgegevens. Niet met de hand wijzigen. Zie STATUS.md sectie 208.",
+  "invoer": {
+    "wallet": "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2",
+    "ontvanger": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+    "betaler": "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4",
+    "bedrag": "1234567",
+    "nonce": "72623859790382856",
+    "client_data_json_b64url": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiNGdEaGphTXppZlhySDV3czlnd0hzbU8xLUE1a2xyQi1RYklROTZmUmVnQSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6MTQyMCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+    "authenticator_data_b64url": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+    "signature_der_b64url": "MEUCIGjECYf0mI0wZCUExNmEPQVKRvnpqJ2TVPvuBeYSbsPVAiEAjzfBiOS8ZYA3aKj9NqAs6wHLHsVVqIwmanXu87BQRi8",
+    "passkey_b64url": "Ax4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlu"
+  },
+  "instructies": [
+    {
+      "programma": "Secp256r1SigVerify1111111111111111111111111",
+      "accounts": [],
+      "data_hex": "01001000ffff5000ffff71004500ffff68c40987f4988d30642504c4d9843d054a46f9e9a89d9354fbee05e6126ec3d570c83e761b439a80c8975702c95fd314bb1bdbe8516f125e8943dbcf4c12df22031e18532fd4754c02f3041d9c75ceb33b83ffd81ac7ce4fe882ccb1c98bc5896e49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d9763050000000147bf2e42e201ea97758a7abedefca1108f86c36ac892238b9d503d71cbd1b4e9"
+    },
+    {
+      "programma": "9ma6vQVA71yUD6jqvyMuYXnMBYGoE7u9bTUbBYEMGBK9",
+      "accounts": [
+        {
+          "adres": "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2",
+          "ondertekenaar": false,
+          "schrijfbaar": true
+        },
+        {
+          "adres": "FJa5AYrnj4YmdUxT7oB9yLLZGXMHBYKiRyuiniGr9wbF",
+          "ondertekenaar": false,
+          "schrijfbaar": true
+        },
+        {
+          "adres": "5LQFXcd69sEzuqpDMwVM7nRjt7WStc31EUzpAV2LJFEj",
+          "ondertekenaar": false,
+          "schrijfbaar": true
+        },
+        {
+          "adres": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+          "ondertekenaar": false,
+          "schrijfbaar": true
+        },
+        {
+          "adres": "7GcdTGNSxKTHmnoyGuwuhCR4X6mtMJwjNeeaCyc7ug98",
+          "ondertekenaar": false,
+          "schrijfbaar": false
+        },
+        {
+          "adres": "Sysvar1nstructions1111111111111111111111111",
+          "ondertekenaar": false,
+          "schrijfbaar": false
+        }
+      ],
+      "data_hex": "82ddf29a0dc1bd1d87d61200000000000807060504030201860000007b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22346744686a614d7a696658724835777339677748736d4f312d41356b6c72422d5162495139366652656741222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a31343230222c2263726f73734f726967696e223a66616c73657d"
+    }
+  ],
+  "bericht_hex": "010004093333333333333333333333333333333333333333333333333333333333333333111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222224067128dff33c4296d9d58c203d7cf0bc78ef48abc56258ed31357f28c88200cd483e297f8fc647207947e225077e621d227cfe41dc4350a6a8b7c514d8fbcca5d261e7476b559bc8473ae496fd3fc72bb6d7097acf2098295cbafed5a89e63382487aca997b4809e6789e1ad5741209ad90223bc9e50e231c82748b5294f0fc06920dec2fea71b5b723814d742da9031c83e75fdb795d568e7547802000000006a7d517187bd16635dad40455fdc2c0c124c68f215675a5dbbacb5f080000004444444444444444444444444444444444444444444444444444444444444444020700b60101001000ffff5000ffff71004500ffff68c40987f4988d30642504c4d9843d054a46f9e9a89d9354fbee05e6126ec3d570c83e761b439a80c8975702c95fd314bb1bdbe8516f125e8943dbcf4c12df22031e18532fd4754c02f3041d9c75ceb33b83ffd81ac7ce4fe882ccb1c98bc5896e49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d9763050000000147bf2e42e201ea97758a7abedefca1108f86c36ac892238b9d503d71cbd1b4e90606010403020508a20182ddf29a0dc1bd1d87d61200000000000807060504030201860000007b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22346744686a614d7a696658724835777339677748736d4f312d41356b6c72422d5162495139366652656741222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a31343230222c2263726f73734f726967696e223a66616c73657d"
+}
